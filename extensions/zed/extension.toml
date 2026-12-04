@@ -1,0 +1,16 @@
+id = "flowyml-studio"
+name = "FlowyML Studio"
+version = "2.2.1"
+schema_version = 1
+authors = ["UnicoLab"]
+description = "Inspect live pipeline and notebook DAGs, named artifacts and source diagnostics in Python projects."
+repository = "https://github.com/UnicoLab/FlowyML"
+snippets = ["./snippets/python.json"]
+
+[lib]
+kind = "Rust"
+version = "0.7.0"
+
+[language_servers.flowyml]
+name = "FlowyML Studio"
+languages = ["Python"]

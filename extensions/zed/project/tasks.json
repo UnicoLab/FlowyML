@@ -1,0 +1,70 @@
+[
+  {
+    "args": [
+      "inspect",
+      "$ZED_FILE:${ZED_SELECTED_TEXT:job}"
+    ],
+    "command": "flowyml",
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "label": "FlowyML: Inspect pipeline and artifacts"
+  },
+  {
+    "args": [
+      "run",
+      "$ZED_FILE:${ZED_SELECTED_TEXT:job}"
+    ],
+    "command": "flowyml",
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "label": "FlowyML: Run pipeline"
+  },
+  {
+    "args": [
+      "run",
+      "$ZED_FILE:${ZED_SELECTED_TEXT:job}",
+      "--tui"
+    ],
+    "command": "flowyml",
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "label": "FlowyML: Run with the terminal inspector"
+  },
+  {
+    "args": [
+      "runs",
+      "list"
+    ],
+    "command": "flowyml",
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "label": "FlowyML: Recent runs"
+  },
+  {
+    "args": [
+      "logs",
+      "--follow",
+      "--",
+      "$ZED_SELECTED_TEXT"
+    ],
+    "command": "flowyml",
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "label": "FlowyML: Follow logs for selected run ID"
+  },
+  {
+    "args": [
+      "ui",
+      "start",
+      "--open-browser"
+    ],
+    "command": "flowyml",
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "label": "FlowyML: Open run dashboard"
+  },
+  {
+    "args": [
+      "start",
+      "--file",
+      "$ZED_FILE"
+    ],
+    "command": "fmln",
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "label": "FlowyML: Open notebook"
+  }
+]

@@ -6,8 +6,7 @@ import sys
 from flowyml_notebook.reactive import ReactiveGraph
 
 
-def main():
-    source = json.load(sys.stdin)
+def cell_graph(source):
     cells = {str(c["index"]): c for c in source["cells"] if c["type"] == "code"}
     if hasattr(ReactiveGraph, "from_cells"):
         graph = ReactiveGraph.from_cells((key, cell["text"]) for key, cell in cells.items())
@@ -29,8 +28,8 @@ def main():
                 "inputProducers": info.get("input_producers"),
             },
         )
-    json.dump({"name": source["name"], "unit": "cell", "nodes": nodes, "errors": []}, sys.stdout)
+    return {"name": source["name"], "unit": "cell", "nodes": nodes, "errors": []}
 
 
 if __name__ == "__main__":
-    main()
+    json.dump(cell_graph(json.load(sys.stdin)), sys.stdout)

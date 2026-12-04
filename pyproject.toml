@@ -86,6 +86,7 @@ pytest = ">=7.0.0"
 pytest-cov = ">=4.0.0"
 pytest-xdist = ">=3.5"
 pytest-mock = ">=3.12"
+trio = ">=0.25"
 pre-commit = ">=2.0.0"
 ipykernel = ">=7.1.0"
 
@@ -220,6 +221,7 @@ version_toml = [
     "pyproject.toml:tool.poetry.version",
     "runtime/pyproject.toml:project.version",
     "light/pyproject.toml:project.version",
+    "extensions/zed/extension.toml:version",
 ]
 assets = ["poetry.lock"]
 version_variables = [

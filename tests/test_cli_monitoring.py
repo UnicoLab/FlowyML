@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from click import unstyle
 from click.testing import CliRunner
 
 from flowyml.cli.main import cli
@@ -140,7 +141,7 @@ def test_timeout_requires_wait_mode_before_attempting_work(args, monkeypatch):
     submit = Mock()
     monkeypatch.setattr("flowyml.cli.run.run_pipeline", submit)
     result = CliRunner().invoke(cli, [*args, "--timeout", "1"])
-    assert result.exit_code == 2 and "--timeout requires" in result.stderr
+    assert result.exit_code == 2 and "--timeout requires" in unstyle(result.stderr)
     submit.assert_not_called()
 
 

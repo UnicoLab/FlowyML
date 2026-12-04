@@ -1,0 +1,15 @@
+[
+  {
+    "adapter": "Debugpy",
+    "args": [
+      "debug",
+      "$ZED_FILE",
+      "${ZED_SELECTED_TEXT:job}"
+    ],
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "justMyCode": true,
+    "label": "FlowyML: Debug pipeline",
+    "program": "$ZED_WORKTREE_ROOT/.zed/flowyml_debug.py",
+    "request": "launch"
+  }
+]
