@@ -231,6 +231,7 @@ class ComputeConfig(BaseModel):
         default=None,
         description="Machine size (e.g. Standard_DS3_v2, n1-standard-4).",
     )
+    target: str | None = Field(default=None, description="Existing compute target name for remote execution.")
     min_instances: int = Field(
         alias="minInstances",
         default=0,
@@ -911,15 +912,7 @@ class StackDefinition(BaseModel):
                     "AzureML stack requires azure-ai-ml. Install with: pip install flowyml[azure]",
                 ) from exc
 
-            azure_kwargs: dict[str, Any] = {
-                "name": self.name,
-            }
-
-            # Map enterprise spec fields to AzureMLStack constructor params
-            if compute.size:
-                azure_kwargs["compute"] = compute.size
-
-            return AzureMLStack(**azure_kwargs)
+            return AzureMLStack(name=self.name, compute=compute.target, image=self.spec.runtime.base_image)
 
         # -----------------------------------------------------------
         # Databricks

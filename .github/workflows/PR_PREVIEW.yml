@@ -1,5 +1,8 @@
 name: Deploy PR Pages Preview
 
+permissions:
+  contents: read
+
 on:
   workflow_dispatch:
   push:
@@ -42,17 +45,36 @@ jobs:
           python -m pip install --upgrade pip
           # installing poetry
           pip install poetry
-          # disable venvs
-          poetry config virtualenvs.create false
-          # assuring we have all extras for testing as well
-          poetry install --with docs --no-interaction
+          poetry install --only main,docs --no-interaction
 
       - name: Install and Build
         shell: bash
         run: |
-          mkdocs build
+          poetry run mkdocs build
           echo "DOC GENERATED - OK!"
 
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request'
+        with:
+          name: docs-preview
+          path: site
+          if-no-files-found: error
+
+  publish-preview:
+    needs: deploy-pr-preview
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: docs-preview
+          path: site
       - name: Deploy preview
         uses: rossjrw/pr-preview-action@v1
         with:

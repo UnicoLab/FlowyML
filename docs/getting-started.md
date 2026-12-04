@@ -19,7 +19,7 @@ FlowyML requires Python 3.10 or higher.
 ### 🔧 Basic Installation
 
 ```bash
-pip install flowyml
+pip install "flowyml[basic]"
 ```
 
 !!! tip "💡 Pro Tip"

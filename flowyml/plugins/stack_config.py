@@ -287,8 +287,8 @@ class StackConfig:
         orchestrator = self._instantiate_component(
             self.orchestrator,
             fallback_type="local",
+            required=True,
         )
-        # Fallback: if the registry didn't know the type, use LocalOrchestrator
         if orchestrator is None:
             from flowyml.core.orchestrator import LocalOrchestrator
 
@@ -307,13 +307,13 @@ class StackConfig:
 
         # --- Metadata store ---
         from flowyml.storage.metadata import SQLiteMetadataStore
+        from flowyml.utils.config import get_config as get_flowyml_config
 
-        metadata_store_config = getattr(self, "metadata_store", None)
-        if metadata_store_config and isinstance(metadata_store_config, dict):
-            db_path = metadata_store_config.get("path", ".flowyml/metadata.db")
-            metadata_store = SQLiteMetadataStore(db_path)
-        else:
-            metadata_store = SQLiteMetadataStore()
+        db_path = self.metadata_store.get("path") if isinstance(self.metadata_store, dict) else None
+        metadata_store = SQLiteMetadataStore(
+            db_path=db_path or str(get_flowyml_config().metadata_db),
+            db_url=None if db_path else os.getenv("FLOWYML_DATABASE_URL"),
+        )
 
         # --- Container registry (optional) ---
         container_registry = self._instantiate_component(self.container_registry)
@@ -360,6 +360,8 @@ class StackConfig:
     def _instantiate_component(
         config: dict[str, Any] | None,
         fallback_type: str | None = None,
+        *,
+        required: bool = False,
     ) -> Any | None:
         """Instantiate a stack component from its config dict.
 
@@ -370,6 +372,7 @@ class StackConfig:
         Args:
             config: Component configuration dict (must have a ``type`` key).
             fallback_type: Default type name when config is None or has no type.
+            required: Raise if a configured component cannot be constructed.
 
         Returns:
             Component instance, or ``None`` if unresolvable.
@@ -395,6 +398,8 @@ class StackConfig:
         registry = get_component_registry()
         component_cls = registry.get_component(comp_type)
         if component_cls is None:
+            if required:
+                raise ValueError(f"Unknown orchestrator type '{comp_type}'")
             logger.warning(
                 f"Component type '{comp_type}' not found in registry. Available: {registry.list_all()}",
             )
@@ -411,6 +416,8 @@ class StackConfig:
         try:
             return component_cls(**mapped)
         except TypeError as exc:
+            if required:
+                raise ValueError(f"Invalid configuration for orchestrator '{comp_type}': {exc}") from exc
             # Gracefully handle unexpected kwargs
             logger.warning(f"Failed to instantiate {comp_type}: {exc}")
             try:

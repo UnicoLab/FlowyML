@@ -42,7 +42,7 @@ The fastest way to run FlowyML — no containers, no infrastructure. Just instal
 
 ```bash
 # Install FlowyML
-pip install flowyml
+pip install "flowyml[basic]"
 
 # Run a pipeline
 python my_pipeline.py

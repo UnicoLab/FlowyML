@@ -1,4 +1,7 @@
 name: Pre-commit checks
+permissions:
+  contents: read
+
 on:
   pull_request:
     branches:
@@ -9,9 +12,6 @@ on:
       - edited
       - synchronize
   workflow_dispatch:
-    branches:
-      - dev
-      - main
 
 concurrency:
   group: "${{ github.workflow }} @ ${{ github.event.pull_request.head.label || github.head_ref || github.ref }}"
@@ -22,36 +22,31 @@ jobs:
     runs-on: ["ubuntu-latest"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - name: Check Pull Request Title
-        uses: Slashgear/action-check-pr-title@main
-        with:
-          # Kept identical to the `validate-commit-msg` hook in
-          # .pre-commit-config.yaml so a title that passes locally passes here.
-          # The previous pattern was double-escaped for a YAML single-quoted
-          # scalar (which has no backslash escapes), so `[a-z,A-Z,0-9,\-,...]`
-          # reached JavaScript containing a `\`-to-`,` range and RegExp threw
-          # "Range out of order in character class" before reading any title -
-          # the check could never pass, whatever the PR was called.
-          regexp: '^(break|build|ci|docs|feat|fix|perf|refactor|style|test|ops|hotfix|release|maint|init|enh|revert|reformat)(\([\w.,\-()/]+\))?(!)?:\s.+$'
-      - name: Getting changed files list
-        id: files
-        uses: jitterbit/get-changed-files@v1
-      - name: Checking changed files
-        shell: bash
+        if: github.event_name == 'pull_request'
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          TITLE_PATTERN: '^(break|build|ci|docs|feat|fix|perf|refactor|style|test|ops|hotfix|release|maint|init|enh|revert|reformat)(\([\w.,\-()/]+\))?(!)?:\s.+$'
         run: |
-          echo "Changed files"
-          echo ${{ steps.files.outputs.all }}
-          echo "Github Client version"
-          echo $(gh --version)
-      - name: Pre-Commit Checks
+          python - <<'PYTHON'
+          import os, re
+          if not re.fullmatch(os.environ["TITLE_PATTERN"], os.environ["TITLE"]):
+              raise SystemExit("Use a conventional commit title for the pull request.")
+          PYTHON
+      - name: Run pre-commit
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          python -m pip install --upgrade pip
-          pip install pre-commit
-          echo "Running pre-commit scans:"
-          # adding log display in case of pre-commit errors
-          pre-commit run -v --files ${{ steps.files.outputs.all }}
-        shell: bash
+          python -m pip install pre-commit
+          if [[ -n "$BASE" ]]; then
+            pre-commit run --from-ref "$BASE" --to-ref "$HEAD"
+          else
+            pre-commit run --all-files
+          fi

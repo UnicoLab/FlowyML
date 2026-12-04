@@ -33,14 +33,16 @@ import { Button } from './ui/Button';
 import { formatDate } from '../utils/date';
 import { downloadArtifactById } from '../utils/downloads';
 import { Link, useNavigate } from 'react-router-dom';
+import { assetApiPath, producerProject, runPath } from '../utils/runPath';
 import { motion } from 'framer-motion';
 import { ProjectSelector } from './ProjectSelector';
 import { fetchApi } from '../utils/api';
 import { DatasetViewer } from './DatasetViewer';
 import { TrainingHistoryChart } from './TrainingHistoryChart';
 
-export function AssetDetailsPanel({ asset, onClose, hideHeader = false }) {
+export function AssetDetailsPanel({ asset, onClose, onProjectUpdate, hideHeader = false }) {
     const [activeTab, setActiveTab] = useState('overview');
+    const [projectError, setProjectError] = useState('');
     const [currentProject, setCurrentProject] = useState(asset?.project);
     const navigate = useNavigate();
 
@@ -60,16 +62,19 @@ export function AssetDetailsPanel({ asset, onClose, hideHeader = false }) {
 
     const handleProjectUpdate = async (newProject) => {
         try {
-            await fetchApi(`/api/assets/${asset.artifact_id}/project`, {
+            setProjectError('');
+            const response = await fetchApi(assetApiPath(asset.artifact_id, currentProject, '/project'), {
                 method: 'PUT',
                 headers: {
                     'Content-Type': 'application/json',
                 },
                 body: JSON.stringify({ project_name: newProject })
             });
+            if (!response.ok) throw new Error((await response.json()).detail || response.statusText);
             setCurrentProject(newProject);
+            onProjectUpdate?.();
         } catch (error) {
-            console.error('Failed to update project:', error);
+            setProjectError(error.message);
         }
     };
 
@@ -147,6 +152,7 @@ export function AssetDetailsPanel({ asset, onClose, hideHeader = false }) {
                             <Badge className={`bg-gradient-to-r ${config.color} text-white border-0`}>
                                 {asset.type}
                             </Badge>
+                            {projectError && <p role="alert" className="text-sm text-red-600">{projectError}</p>}
                             <ProjectSelector
                                 currentProject={currentProject}
                                 onUpdate={handleProjectUpdate}
@@ -279,7 +285,7 @@ export function AssetDetailsPanel({ asset, onClose, hideHeader = false }) {
                                                 icon={Activity}
                                                 label="Run"
                                                 value={asset.run_id.slice(0, 12) + '...'}
-                                                to={`/runs/${asset.run_id}`}
+                                                to={runPath(asset.run_id, producerProject(asset))}
                                             />
                                         )}
                                     </div>
@@ -341,7 +347,7 @@ export function AssetDetailsPanel({ asset, onClose, hideHeader = false }) {
                 <div className="p-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50">
                     <div className="flex gap-2">
                         <Button
-                            onClick={() => downloadArtifactById(asset.artifact_id)}
+                            onClick={() => downloadArtifactById(asset.artifact_id, asset.project)}
                             disabled={!asset.artifact_id}
                             className="flex-1"
                         >
@@ -358,7 +364,7 @@ export function AssetDetailsPanel({ asset, onClose, hideHeader = false }) {
                             </Button>
                         )}
                         {asset.run_id && (
-                            <Link to={`/runs/${asset.run_id}`}>
+                            <Link to={runPath(asset.run_id, producerProject(asset))}>
                                 <Button variant="outline">
                                     <ExternalLink size={16} className="mr-2" />
                                     View in Run

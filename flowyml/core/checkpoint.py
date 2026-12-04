@@ -2,6 +2,13 @@
 
 import json
 import pickle
+import tempfile
+from contextlib import suppress
+from uuid import uuid4
+
+from filelock import FileLock
+
+from flowyml.utils.run_logs import run_directory
 from pathlib import Path
 from typing import Any
 from datetime import datetime
@@ -30,9 +37,23 @@ class PipelineCheckpoint:
         self.checkpoint_dir = Path(checkpoint_dir)
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
-        self.checkpoint_file = self.checkpoint_dir / f"{run_id}.json"
-        self.state_dir = self.checkpoint_dir / run_id
+        self.state_dir = run_directory(self.checkpoint_dir, run_id)
         self.state_dir.mkdir(exist_ok=True)
+        self.checkpoint_file = self.checkpoint_dir / f"{run_id}.json"
+        self._lock = FileLock(self.state_dir / ".lock")
+
+    def _write(self, data: dict[str, Any]) -> None:
+        with tempfile.TemporaryDirectory(dir=self.checkpoint_dir) as directory:
+            staged = Path(directory) / "checkpoint.json"
+            with staged.open("w") as handle:
+                json.dump(data, handle, indent=2)
+            staged.replace(self.checkpoint_file)
+
+    def _state_file(self, data, step_name):
+        name = data.get("state_files", {}).get(step_name, f"{step_name}.pkl")
+        if Path(name).name != name or not name.endswith(".pkl"):
+            raise ValueError(f"Invalid checkpoint file for step '{step_name}'")
+        return self.state_dir / name
 
     def save_step_state(
         self,
@@ -40,89 +61,110 @@ class PipelineCheckpoint:
         outputs: Any,
         metadata: dict[str, Any] | None = None,
     ) -> None:
-        """Save state after completing a step."""
-        # Save outputs
-        output_file = self.state_dir / f"{step_name}.pkl"
-        with open(output_file, "wb") as f:
-            pickle.dump(outputs, f)
+        """Publish the new payload and manifest together. Readers keep the old payload until commit."""
+        with self._lock:
+            data = self.load()
+            old_file = self._state_file(data, step_name) if step_name in data.get("completed_steps", []) else None
+            payload = self.state_dir / f"{uuid4().hex}.pkl"
+            try:
+                with payload.open("xb") as handle:
+                    pickle.dump(outputs, handle)
+                completed = data.setdefault("completed_steps", [])
+                if step_name not in completed:
+                    completed.append(step_name)
+                data.setdefault("state_files", {})[step_name] = payload.name
+                data.setdefault("step_metadata", {})[step_name] = metadata or {}
+                pending = data.get("rerun_steps", [])
+                if step_name in pending:
+                    pending.remove(step_name)
+                data.update(run_id=self.run_id, last_completed_step=step_name, last_update=datetime.now().isoformat())
+                self._write(data)
+            except BaseException:
+                payload.unlink(missing_ok=True)
+                raise
+            if old_file is not None:
+                with suppress(OSError):
+                    old_file.unlink(missing_ok=True)
 
-        # Update checkpoint metadata
-        checkpoint_data = self.load() if self.checkpoint_file.exists() else {}
-
-        # Get existing completed steps (avoid duplicates)
-        completed_steps = checkpoint_data.get("completed_steps", [])
-        if step_name not in completed_steps:
-            completed_steps.append(step_name)
-
-        checkpoint_data.update(
-            {
-                "run_id": self.run_id,
-                "last_completed_step": step_name,
-                "last_update": datetime.now().isoformat(),
-                "completed_steps": completed_steps,
-                "step_metadata": checkpoint_data.get("step_metadata", {}),
-            },
-        )
-
-        if metadata:
-            checkpoint_data["step_metadata"][step_name] = metadata
-
-        # Save checkpoint
-        with open(self.checkpoint_file, "w") as f:
-            json.dump(checkpoint_data, f, indent=2)
+    def read_step(self, step_name: str) -> tuple[Any, dict]:
+        """Read the payload and metadata from the same committed checkpoint."""
+        with self._lock:
+            data = self.load()
+            if step_name not in data.get("completed_steps", []):
+                raise FileNotFoundError(f"No checkpoint found for step: {step_name}")
+            path = self._state_file(data, step_name)
+            if path.exists():
+                with path.open("rb") as handle:
+                    value = pickle.load(handle)
+            elif step_name in data.get("step_outputs", {}):
+                value = data["step_outputs"][step_name]
+            else:
+                raise FileNotFoundError(f"No checkpoint found for step: {step_name}")
+            return value, data.get("step_metadata", {}).get(step_name, {})
 
     def load_step_state(self, step_name: str) -> Any:
-        """Load state for a specific step."""
-        output_file = self.state_dir / f"{step_name}.pkl"
-        if not output_file.exists():
-            raise FileNotFoundError(f"No checkpoint found for step: {step_name}")
-
-        with open(output_file, "rb") as f:
-            return pickle.load(f)
+        """Load a step value from a current or legacy checkpoint."""
+        return self.read_step(step_name)[0]
 
     def load(self) -> dict[str, Any]:
-        """Load checkpoint metadata."""
-        if not self.checkpoint_file.exists():
+        try:
+            with self.checkpoint_file.open() as handle:
+                return json.load(handle)
+        except FileNotFoundError:
             return {}
 
-        with open(self.checkpoint_file) as f:
-            return json.load(f)
-
     def exists(self) -> bool:
-        """Check if checkpoint exists."""
-        return self.checkpoint_file.exists()
+        return self.checkpoint_file.is_file()
 
     def get_completed_steps(self) -> list:
-        """Get list of completed steps."""
-        data = self.load()
-        return data.get("completed_steps", [])
+        return self.load().get("completed_steps", [])
 
     def save(self, data: dict[str, Any]) -> None:
-        """Save arbitrary checkpoint data.
+        """Merge arbitrary checkpoint metadata atomically."""
+        with self._lock:
+            existing = self.load()
+            existing.update(data)
+            existing.setdefault("run_id", self.run_id)
+            existing["last_update"] = data.get("last_update", datetime.now().isoformat())
+            self._write(existing)
 
-        This is a convenience method for saving full checkpoint state.
-        For saving individual step results, use save_step_state().
-
-        Args:
-            data: Dictionary of checkpoint data to save
-        """
-        # Merge with existing data
-        existing = self.load() if self.checkpoint_file.exists() else {}
-        existing.update(data)
-        existing.setdefault("run_id", self.run_id)
-        existing.setdefault("last_update", datetime.now().isoformat())
-
-        with open(self.checkpoint_file, "w") as f:
-            json.dump(existing, f, indent=2)
+    def rewind(self, keep, execute) -> dict:
+        """Invalidate the old suffix before executing it, including across failures and process restarts."""
+        with self._lock:
+            data = self.load()
+            previous = data.get("completed_steps", [])
+            completed = [name for name in previous if name in keep and name != "pipeline_complete"]
+            removed = set(previous).difference(completed)
+            files = []
+            for name in removed:
+                # Discard malformed legacy references without unlinking an unrelated path.
+                with suppress(ValueError):
+                    files.append(self._state_file(data, name))
+            for key in ("state_files", "step_metadata", "step_outputs"):
+                if key in data:
+                    data[key] = {name: value for name, value in data[key].items() if name not in removed}
+            data.update(
+                completed_steps=completed,
+                last_completed_step=completed[-1] if completed else None,
+                last_update=datetime.now().isoformat(),
+                rerun_steps=sorted(
+                    (set(data.get("rerun_steps", [])) | set(execute) | removed)
+                    - set(completed)
+                    - {"pipeline_complete"},
+                ),
+            )
+            self._write(data)
+            for path in files:
+                with suppress(OSError):
+                    path.unlink(missing_ok=True)
+            return data
 
     def clear(self) -> None:
-        """Clear checkpoint data."""
-        if self.checkpoint_file.exists():
-            self.checkpoint_file.unlink()
-
-        # Clear state files
-        for file in self.state_dir.glob("*.pkl"):
-            file.unlink()
+        """Remove the published checkpoint and its payloads."""
+        with self._lock:
+            self.checkpoint_file.unlink(missing_ok=True)
+            for path in self.state_dir.glob("*.pkl"):
+                path.unlink()
 
     def resume_point(self) -> str | None:
         """Get the resume point (last completed step)."""
@@ -137,61 +179,23 @@ def checkpoint_enabled_pipeline(pipeline, run_id: str):
     When resuming, completed steps are skipped and their cached outputs
     are injected automatically by the orchestrator.
     """
-    checkpoint = PipelineCheckpoint(run_id)
+    from functools import wraps
+    from flowyml.utils.config import get_config
 
-    # Attach checkpoint to pipeline so orchestrator can access it
-    pipeline._checkpoint = checkpoint
-
-    # Store original run method
     original_run = pipeline.run
 
+    @wraps(original_run)
     def run_with_checkpoints(*args, **kwargs):
-        """Modified run method with checkpointing."""
-        if checkpoint.exists():
-            completed = checkpoint.get_completed_steps()
+        selected_id = kwargs.setdefault("run_id", run_id)
+        if kwargs.get("dry_run") or "_resume_checkpoint" in kwargs:
+            return original_run(*args, **kwargs)
+        checkpoint = PipelineCheckpoint(selected_id, str(get_config().checkpoint_dir))
+        if "pipeline_complete" in checkpoint.get_completed_steps():
+            import warnings
 
-            # Check if pipeline itself completed previously
-            if "pipeline_complete" in completed:
-                import warnings
+            warnings.warn(f"Pipeline run '{selected_id}' already completed. Re-running from scratch.", stacklevel=2)
+            checkpoint.clear()
+        return original_run(*args, _resume_checkpoint=checkpoint, **kwargs)
 
-                warnings.warn(
-                    f"Pipeline run '{run_id}' already completed. "
-                    "Re-running from scratch. Use a new run_id for fresh runs.",
-                    stacklevel=2,
-                )
-                checkpoint.clear()
-                pipeline._resume_from_checkpoint = False
-                pipeline._completed_steps_from_checkpoint = set()
-            else:
-                # Resume: mark completed steps so orchestrator skips them
-                pipeline._resume_from_checkpoint = True
-                pipeline._completed_steps_from_checkpoint = set(completed)
-
-                resume_pt = checkpoint.resume_point()
-                import logging
-
-                logger = logging.getLogger("flowyml.checkpoint")
-                logger.info(
-                    f"Resuming pipeline from checkpoint. Completed steps: {completed}. Last completed: {resume_pt}",
-                )
-        else:
-            pipeline._resume_from_checkpoint = False
-            pipeline._completed_steps_from_checkpoint = set()
-
-        # Run the pipeline (orchestrator handles skip logic)
-        result = original_run(*args, **kwargs)
-
-        # Save final checkpoint on success
-        if result.success:
-            checkpoint.save_step_state(
-                "pipeline_complete",
-                result.outputs,
-                metadata={"duration": result.duration_seconds},
-            )
-
-        return result
-
-    # Replace run method
     pipeline.run = run_with_checkpoints
-
     return pipeline

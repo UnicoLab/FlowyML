@@ -1,7 +1,8 @@
 include README.md
 include LICENSE
 include pyproject.toml
-recursive-include flowyml *.py
+include alembic.ini
+recursive-include flowyml *.py *.mako
 recursive-include flowyml/ui/frontend/dist *
 recursive-exclude tests *
 recursive-exclude docs *

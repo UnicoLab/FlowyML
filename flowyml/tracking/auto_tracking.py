@@ -460,11 +460,16 @@ class AutoTracker:
                 run_id=run_id,
                 pipeline_name=experiment_name,
                 parameters=self._parameters,
+                **(
+                    {"runs_dir": pipeline.runs_dir, "file_record": pipeline._file_record(result)}
+                    if isinstance(getattr(result, "run_file_id", None), str) and hasattr(pipeline, "_file_record")
+                    else {}
+                ),
             )
             if self._metrics:
                 run.log_metrics(self._metrics)
             run.complete(
-                status="success" if getattr(result, "success", False) else "failed",
+                status="success" if getattr(result, "success", False) else getattr(result, "state", "failed"),
             )
 
         except Exception as e:

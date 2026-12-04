@@ -69,7 +69,7 @@ A flowyml ML pipeline project.
 
 1. Install dependencies:
 ```bash
-pip install flowyml
+pip install "flowyml[basic]"
 ```
 
 2. Run the pipeline:
@@ -199,7 +199,7 @@ if __name__ == "__main__":
     result = pipeline.run()
     print("\\nTraining complete!")
 """,
-            "requirements.txt": """flowyml
+            "requirements.txt": """flowyml[basic]
 torch>=2.0.0
 numpy
 """,

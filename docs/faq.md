@@ -31,7 +31,7 @@ Quick answers to the most common questions about FlowyML.
 
     ```bash
     python --version  # Must be 3.10+
-    pip install flowyml
+    pip install "flowyml[basic]"
     ```
 
     [:octicons-arrow-right-24: Installation guide →](INSTALLATION.md)
@@ -77,7 +77,7 @@ Quick answers to the most common questions about FlowyML.
 
     They work together but are independent packages:
     ```bash
-    pip install flowyml           # The pipeline framework
+    pip install "flowyml[basic]"           # The pipeline framework
     pip install flowyml-notebook   # The reactive notebook
     ```
 

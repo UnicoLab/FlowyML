@@ -12,7 +12,7 @@ export function ProjectArtifactsList({ projectId, type }) {
     useEffect(() => {
         const fetchArtifacts = async () => {
             try {
-                let url = `/api/assets?project=${projectId}`;
+                let url = `/api/assets/?project=${encodeURIComponent(projectId)}`;
                 if (type) {
                     url += `&asset_type=${type}`;
                 }
@@ -84,7 +84,7 @@ export function ProjectArtifactsList({ projectId, type }) {
             label: 'Actions',
             render: (item) => (
                 <button
-                    onClick={() => downloadArtifactById(item.artifact_id)}
+                    onClick={() => downloadArtifactById(item.artifact_id, item.project)}
                     className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-sm font-medium text-primary-600 hover:text-primary-700 hover:bg-primary-50 transition-colors disabled:opacity-50"
                     disabled={!item.artifact_id}
                 >
@@ -127,7 +127,7 @@ export function ProjectArtifactsList({ projectId, type }) {
                     </div>
 
                     <button
-                        onClick={() => downloadArtifactById(item.artifact_id)}
+                        onClick={() => downloadArtifactById(item.artifact_id, item.project)}
                         className="mt-4 inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-primary-50 text-primary-700 hover:bg-primary-100 transition-colors disabled:opacity-50"
                         disabled={!item.artifact_id}
                     >

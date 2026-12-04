@@ -1,3 +1,4 @@
+import { stepStatus } from '../utils/runStatus';
 import React, { useCallback, useMemo, useEffect } from 'react';
 import ReactFlow, {
     Background,
@@ -111,7 +112,7 @@ export function PipelineGraph({ dag, steps, selectedStep, onStepSelect, onArtifa
         // 1. Create Step Nodes and Connections
         dag.nodes.forEach(node => {
             const stepData = steps?.[node.id] || {};
-            const status = stepData.success ? 'success' : stepData.error ? 'failed' : stepData.running ? 'running' : 'pending';
+            const status = stepStatus(stepData);
             const executionGroup = stepData.execution_group;
             const groupColor = executionGroup ? groupColors[executionGroup] : null;
 
@@ -271,7 +272,8 @@ function CustomStepNode({ data }) {
         }
     };
 
-    const config = statusConfig[data.status] || statusConfig.pending;
+    const style = { completed: 'success', cached: 'success', dead: 'failed' }[data.status] || data.status;
+    const config = statusConfig[style] || statusConfig.pending;
     const groupColor = data.groupColor;
     const hasGroup = data.execution_group && groupColor;
 

@@ -2,7 +2,7 @@
 
 ## 📦 Installation Guide
 
-Get FlowyML running in seconds. Choose from a lightweight core install, a batteries-included full install, or cloud-specific extras for GCP, AWS, and Azure.
+Install FlowyML to run Python jobs locally. Cloud providers and ML frameworks have optional extras.
 
 <span class="feature-badge">🐍 Python 3.10+</span>
 <span class="feature-badge">📦 pip install</span>
@@ -12,7 +12,7 @@ Get FlowyML running in seconds. Choose from a lightweight core install, a batter
 </div>
 
 !!! tip "Quick start"
-    If you're just exploring FlowyML, run `pip install "flowyml[all]"` and you're ready to go. Come back to this page when you need production-grade deployment. To add support for interactive GUI: `pip install "flowyml[ui]"`.
+    Install `flowyml` for the Basic SDK, tracking, managed artifact storage and Studio. For a local-only Python runner with named artifacts, choose [FlowyML Light](light.md).
 
 ## System Requirements
 
@@ -26,41 +26,107 @@ Get FlowyML running in seconds. Choose from a lightweight core install, a batter
     ---
     Native support for Linux, macOS, and Windows (WSL2 recommended).
 
--   :material-memory: **8GB+ RAM**
+-   :material-memory: **Memory**
     ---
-    Recommended for handling large ML models and intensive pipelines.
+    Size memory for the data and libraries your functions use. Training a large model can require substantially more memory than a Python job that processes small files.
 
 </div>
-
-**Why FlowyML?** We focus on **lightweight core** and **extensible extras**. Install only what you need for your production environment to keep your Docker images slim and secure.
 
 ---
 
 ## Installation Options
 
-Choose the installation that matches your use case:
-
-### Basic Installation — Local Development Only
-
-Install FlowyML core package:
+### Basic installation (default)
 
 ```bash
-pip install flowyml
+python -m pip install flowyml
 ```
 
-**What you get**: Core pipeline orchestration, local artifact storage, metadata tracking.
+Basic includes tracking, artifact storage, Studio and stack orchestration. `flowyml[basic]` selects the same dependencies as `flowyml`. The standalone Light distribution is an explicit opt-in.
 
-**Use this when**: You're prototyping locally and don't need cloud deployment or the web UI yet.
+### Standalone Light installation
 
-### Full Installation — Everything Included (Recommended)
+```bash
+python -m pip install flowyml-light
+```
+
+Light uses the shared standard-library runtime for named artifacts, local pipelines, retries and caching. For the interactive terminal inspector, use `python -m pip install "flowyml-light[tui]"`. Source installs use `python -m pip install ./runtime ./light` or `python -m pip install ./runtime "./light[tui]"`.
+
+Local jobs use `from flowyml.light import ...`, `flowyml inspect job.py:job` and `flowyml run job.py:job --tui` in both editions. Install `flowyml` later to add Basic. To opt into tracking, adapt the graph with `Pipeline.from_light(job)`. [Run and upgrade a local job](light.md)
+
+Python extras add dependencies to the base distribution. Consequently, `pip install "flowyml[light]"` installs Basic and the Light selector together. The standalone install is `pip install flowyml-light`. [Python packaging specification](https://packaging.python.org/en/latest/specifications/dependency-specifiers/#extras)
+
+### Upgrading an older all-in-one install
+
+Older FlowyML releases installed the `flowyml` launcher themselves. The shared runtime now owns it. If your environment already contains `flowyml` and `python -m pip show flowyml-runtime` reports that the runtime is missing, use these two commands once. This order prevents pip from removing the new launcher when it uninstalls the old package.
+
+```bash
+python -m pip uninstall flowyml
+python -m pip install flowyml
+```
+
+With uv, use `uv pip install --upgrade flowyml` in the active environment. After this migration, ordinary pip upgrades work. If you already upgraded an older install with pip and the command disappeared, run `python -m pip install --force-reinstall flowyml-runtime==VERSION`, replacing `VERSION` with the version printed by `python -m pip show flowyml`.
+
+### Working with the Basic SDK
+
+#### Run a plain Python job
+
+Save `[12, 8, 5]` in `orders.json`. Keep the business logic in an ordinary Python module so you can test each function directly or put a breakpoint inside it.
+
+```python title="orders.py"
+import json
+from pathlib import Path
+
+
+def read_orders() -> list[int]:
+    return json.loads(Path("orders.json").read_text(encoding="utf-8"))
+
+
+def total_orders(orders: list[int]) -> int:
+    if any(amount < 0 for amount in orders):
+        raise ValueError("Order amounts must be nonnegative")
+    return sum(orders)
+```
+
+In the job entry point, give the reader's output and the next step's input the same name. The reader retries up to twice and reads the file on every run. The total can be reused when the order amounts match.
+
+```python title="job.py"
+import sys
+
+from flowyml import Pipeline, step
+from orders import read_orders, total_orders
+
+
+if __name__ == "__main__":
+    read = step(outputs=["orders"], retry=2, cache=False)(read_orders)
+    total = step(inputs=["orders"], outputs=["total"], cache="input_hash")(total_orders)
+    job = Pipeline.from_steps(read, total, name="daily_orders")
+    result = job.run(auto_start_ui=False)
+
+    if not result.success:
+        for outcome in result.step_results.values():
+            if outcome.error:
+                print(outcome.error, file=sys.stderr)
+        raise SystemExit(1)
+
+    print(result.outputs["total"])
+```
+
+Run `python job.py` from the directory containing all three files. It prints `25`. Run it again to see the cache hit, or put a negative amount in the file to see the traceback in `orders.py` and an exit status of `1`. Set `cache=False` on a step while debugging edits to its code so each run reaches your breakpoint.
+
+The SDK writes run records and cached values under `.flowyml/` by default. With `auto_start_ui=False` it skips starting the dashboard. Its worker monitor can still attempt to contact the configured FlowyML server.
+
+#### Web UI & API Server
+
+To inspect runs in a browser, start the included server from the job directory with `flowyml ui start --open-browser`.
+
+### Full installation with integrations
 
 ```bash
 pip install "flowyml[all]"
 ```
 
-**What you get**: Web UI, cloud integrations, ML framework support, everything.
-
-**Use this when**: You want to try all FlowyML features without reinstalling. This is the recommended approach for new users.
+The `all` extra includes the framework, provider, and GenAI extras listed in the package. Individual extras can be combined in one command, for example `python -m pip install "flowyml[pytorch,azure]"`.
 
 ---
 
@@ -77,6 +143,10 @@ pip install "flowyml[tensorflow]"
 # PyTorch integration
 pip install "flowyml[pytorch]"
 
+# Standalone Keras integration or MLflow tracking
+pip install "flowyml[keras]"
+pip install "flowyml[mlflow]"
+
 # Scikit-learn utilities
 pip install "flowyml[sklearn]"
 ```
@@ -92,28 +162,21 @@ pip install "flowyml[gcp]"
 # AWS support (SageMaker, S3, ECR)
 pip install "flowyml[aws]"
 
+# SageMaker Python SDK plugins
+pip install "flowyml[sagemaker]"
+
 # Azure support (Azure ML, Blob Storage, ACR)
 pip install "flowyml[azure]"
 ```
 
 **Use this when**: You're deploying to cloud and want cloud-specific features like managed orchestration (Vertex AI), cloud storage (GCS/S3), and container registries.
 
-### Web UI & API Server
-
-```bash
-pip install "flowyml[ui]"
-```
-
-**What you get**: The visualization dashboard, REST API, real-time monitoring.
-
-**Use this when**: You need the visual interface for debugging or monitoring, or building tools that integrate with FlowyML's API.
-
 ### Development
 
-Install development dependencies:
+From a source checkout, install the SDK and its development tools.
 
 ```bash
-pip install flowyml[dev]
+poetry install --with dev
 ```
 
 ## Combining Extras
@@ -122,13 +185,13 @@ You can combine multiple extras:
 
 ```bash
 # TensorFlow + GCP
-pip install flowyml[tensorflow,gcp]
+pip install "flowyml[tensorflow,gcp]"
 
 # All ML frameworks + GCP
-pip install flowyml[tensorflow,pytorch,sklearn,gcp]
+pip install "flowyml[tensorflow,pytorch,sklearn,gcp]"
 
 # Everything including UI
-pip install flowyml[all]
+pip install "flowyml[all]"
 ```
 
 ## From Source
@@ -136,8 +199,11 @@ pip install flowyml[all]
 ```bash
 git clone https://github.com/UnicoLab/FlowyML.git
 cd FlowyML
-pip install -e ".[all]"
+poetry install --only main
+poetry run flowyml inspect examples/light_training.py:job
 ```
+
+Use `-E azure` or `-E all` to add integrations. For editable Basic development with pip, use `python -m pip install -e ./runtime -e .`. To develop only the local runner, use `python -m pip install -e ./runtime ./light`.
 
 ## Docker
 
@@ -157,42 +223,37 @@ docker pull flowyml/flowyml:latest-full
 
 ## Verification
 
-Verify installation:
+Check the installed version in either edition.
 
-```python
-import flowyml
-print(flowyml.__version__)
-
-# Check available features
-from flowyml import check_features
-check_features()
+```bash
+python -m flowyml --version
 ```
 
 ## Requirements by Use Case
 
 ### Local Development
 ```bash
-pip install flowyml
+python -m pip install flowyml
 ```
 
 ### ML Training (TensorFlow)
 ```bash
-pip install flowyml[tensorflow]
+pip install "flowyml[tensorflow]"
 ```
 
 ### ML Training (PyTorch)
 ```bash
-pip install flowyml[pytorch]
+pip install "flowyml[pytorch]"
 ```
 
 ### Production on GCP
 ```bash
-pip install flowyml[gcp,tensorflow]  # or pytorch
+pip install "flowyml[gcp,tensorflow]"  # or pytorch
 ```
 
-### Full Development Setup
+### Full Development Setup From Source
 ```bash
-pip install flowyml[all,dev]
+poetry install --with dev -E all
 ```
 
 ## Installation Best Practices 💡
@@ -205,12 +266,12 @@ pip install flowyml[all,dev]
 # Using venv (built-in)
 python -m venv flowyml-env
 source flowyml-env/bin/activate  # Windows: flowyml-env\Scripts\activate
-pip install "flowyml[all]"
+python -m pip install flowyml
 
 # Using conda
 conda create -n flowyml python=3.10
 conda activate flowyml
-pip install "flowyml[all]"
+python -m pip install flowyml
 ```
 
 **Why this matters**: Prevents conflicts with other Python projects and makes it easy to reproduce your environment.
@@ -224,7 +285,7 @@ For production deployments, pin exact versions:
 pip freeze > requirements.txt
 
 # Or use Poetry (recommended)
-pip install flowyml[all]
+pip install "flowyml[all]"
 poetry lock
 ```
 

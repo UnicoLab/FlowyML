@@ -1,12 +1,14 @@
 """Pipeline Module - Main orchestration for ML pipelines."""
 
 import json
+import logging
 from typing import Any
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
 from flowyml.core.context import Context
-from flowyml.core.step import Step
+from flowyml.core.step import Step, planning_active
 from flowyml.core.graph import DAG, Node
 from flowyml.core.executor import Executor, LocalExecutor, ExecutionResult
 from flowyml.core.cache import CacheStore
@@ -17,9 +19,11 @@ class PipelineResult:
 
     def __init__(self, run_id: str, pipeline_name: str):
         self.run_id = run_id
+        self.run_file_id = uuid4().hex
         self.pipeline_name = pipeline_name
         self.success = False
         self.state = "pending"
+        self._superseded = False
         self.step_results: dict[str, ExecutionResult] = {}
         self.outputs: dict[str, Any] = {}
         self.start_time = datetime.now()
@@ -28,6 +32,8 @@ class PipelineResult:
         self.resource_config: Any | None = None
         self.docker_config: Any | None = None
         self.remote_job_id: str | None = None
+        self.submission_metadata: dict[str, Any] = {}
+        self.plan: dict[str, Any] | None = None
         self.snapshot_hash: str | None = None
 
     def add_step_result(self, result: ExecutionResult) -> None:
@@ -39,10 +45,10 @@ class PipelineResult:
             # Assuming single output for simplicity
             self.outputs[result.step_name] = result.output
 
-    def finalize(self, success: bool) -> None:
+    def finalize(self, success: bool, *, stopped: bool = False) -> None:
         """Mark pipeline as complete."""
         self.success = success
-        self.state = "completed" if success else "failed"
+        self.state = "stopped" if stopped else "completed" if success else "failed"
         self.end_time = datetime.now()
         self.duration_seconds = (self.end_time - self.start_time).total_seconds()
 
@@ -65,6 +71,7 @@ class PipelineResult:
         """Convert to dictionary."""
         return {
             "run_id": self.run_id,
+            "run_file_id": self.run_file_id,
             "pipeline_name": self.pipeline_name,
             "success": self.success,
             "state": self.state,
@@ -73,6 +80,7 @@ class PipelineResult:
             "duration_seconds": self.duration_seconds,
             "snapshot_hash": self.snapshot_hash,
             "metadata": {
+                **self.submission_metadata,
                 "resources": self.resource_config.to_dict()
                 if hasattr(self.resource_config, "to_dict")
                 else self.resource_config,
@@ -83,11 +91,15 @@ class PipelineResult:
             },
             "steps": {
                 name: {
+                    "status": result.status,
                     "success": result.success,
                     "duration": result.duration_seconds,
                     "cached": result.cached,
                     "retries": result.retries,
                     "error": result.error,
+                    "artifact_uri": result.artifact_uri,
+                    "artifact_uris": result.artifact_uris,
+                    **({"telemetry": result.telemetry} if result.telemetry else {}),
                 }
                 for name, result in self.step_results.items()
             },
@@ -97,6 +109,8 @@ class PipelineResult:
         """Generate execution summary."""
         if self.state == "submitted":
             status_line = f"Status: ⏳ SUBMITTED (job: {self.remote_job_id})"
+        elif self.state == "dry_run":
+            status_line = "Status: ✓ VALIDATED (dry run)"
         elif self.success:
             status_line = "Status: ✓ SUCCESS"
         elif self.state == "failed":
@@ -114,8 +128,8 @@ class PipelineResult:
         ]
 
         for name, result in self.step_results.items():
-            status = "✓" if result.success else "✗"
-            cached = " (cached)" if result.cached else ""
+            status = {"stopped": "⏹", "skipped": "⏭", "failed": "✗"}.get(result.status, "✓")
+            cached = f" ({result.status})" if result.status in {"cached", "skipped", "stopped"} else ""
             retries = f" [{result.retries} retries]" if result.retries > 0 else ""
             lines.append(
                 f"  {status} {name}: {result.duration_seconds:.2f}s{cached}{retries}",
@@ -183,6 +197,10 @@ class Pipeline:
                 vp_kwargs["project"] = project
             return VersionedPipeline(name=name, version=version, **vp_kwargs)
         return super().__new__(cls)
+
+    def __getnewargs__(self):
+        # Shallow execution copies share stores and construct an ordinary pipeline with the same name.
+        return (self.name,)
 
     def __init__(
         self,
@@ -288,9 +306,7 @@ class Pipeline:
         # --- Unified Stack Resolution ---
         # Priority: explicit stack arg → env arg → env var → project config → default
         self._env = env
-        self._stack_definition = None  # Enterprise StackDefinition (if resolved)
-
-        resolved_stack = self._resolve_stack_arg(stack, env)
+        resolved_stack, self._stack_definition = self._resolve_stack_arg(stack, env)
         if resolved_stack:
             self._apply_stack(resolved_stack, locked=stack is not None)
         else:
@@ -302,8 +318,8 @@ class Pipeline:
                 if yaml_stack is not None:
                     live_stack = yaml_stack.to_stack()
                     self._apply_stack(live_stack, locked=False)
-            except Exception:
-                pass  # No config file or parse error — continue with defaults
+            except ImportError:
+                pass
 
         # Handle Project Attachment
         # Support both project_name (preferred) and project (for backward compatibility)
@@ -349,7 +365,7 @@ class Pipeline:
         self.step_groups: list[Any] = []  # Will hold StepGroup objects
         self.control_flows: list[Any] = []  # Store conditional control flows (If, Switch, etc.)
 
-    def _resolve_stack_arg(self, stack: Any | None, env: str | None = None) -> Any | None:
+    def _resolve_stack_arg(self, stack: Any | None, env: str | None = None) -> tuple[Any | None, Any | None]:
         """Resolve a stack argument into a runtime Stack instance.
 
         Handles string names, URIs, StackDefinition objects, and Stack instances.
@@ -360,26 +376,27 @@ class Pipeline:
             env: Environment name from project config.
 
         Returns:
-            A runtime ``Stack`` instance, or None if unresolvable.
+            The runtime stack and its optional enterprise policy definition.
         """
         if stack is None and env is None:
-            return None
+            return None, None
 
         # Case 1: Already a Stack instance — use directly
         from flowyml.stacks.base import Stack as BaseStack
 
         if isinstance(stack, BaseStack):
-            return stack
+            return stack, None
 
         # Case 2: StackDefinition instance — convert to Stack
         try:
             from flowyml.stacks.enterprise.models import StackDefinition
-
-            if isinstance(stack, StackDefinition):
-                self._stack_definition = stack
-                return stack.to_stack()
         except ImportError:
             pass
+        else:
+            if isinstance(stack, StackDefinition):
+                return stack.to_stack(), stack
+        if stack is not None and not isinstance(stack, str):
+            raise TypeError("Execution stack must be a name, URI, Stack instance, or StackDefinition")
 
         # Case 3: String (name or URI) or env — use StackResolver
         try:
@@ -388,39 +405,29 @@ class Pipeline:
             resolver = StackResolver()
             stack_name = stack if isinstance(stack, str) else None
             definition = resolver.resolve(stack=stack_name, env=env)
-            if definition:
-                self._stack_definition = definition
-                return definition.to_stack()
-        except ImportError:
-            pass
         except Exception:
-            # Resolver failed — try legacy resolution for string names
-            pass
+            if isinstance(stack, str) and "://" in stack:
+                raise
+        else:
+            if definition:
+                return definition.to_stack(), definition
 
         # Case 4: String name — try legacy StackRegistry
         if isinstance(stack, str):
-            try:
-                from flowyml.stacks.registry import get_registry
+            from flowyml.stacks.registry import get_registry
+            from flowyml.plugins.stack_config import StackConfig, get_stack_manager
 
-                registry = get_registry()
-                legacy_stack = registry.get_stack(stack)
-                if legacy_stack:
-                    return legacy_stack
-            except (ImportError, Exception):
-                pass
+            registered = get_registry().get_stack(stack)
+            if registered:
+                return registered, None
+            config = get_stack_manager().get_stack(stack)
+            if config:
+                return config.to_stack(), None
+            if stack == "local":
+                return StackConfig(name="local").to_stack(), None
+            raise ValueError(f"Unknown execution stack '{stack}'")
 
-            # Also try plugin StackConfig
-            try:
-                from flowyml.plugins.stack_config import get_stack_manager
-
-                manager = get_stack_manager()
-                stack_config = manager.get_stack(stack)
-                if stack_config:
-                    return stack_config.to_stack()
-            except (ImportError, Exception):
-                pass
-
-        return None
+        return None, None
 
     def _apply_stack(self, stack: Any | None, locked: bool) -> None:
         """Attach a stack and update executors/metadata."""
@@ -495,6 +502,26 @@ class Pipeline:
         """
         pipeline = cls(name=name, **kwargs)
         pipeline.add_steps(list(steps))
+        return pipeline
+
+    @classmethod
+    def from_light(cls, definition, **options) -> "Pipeline":
+        """Use an existing local graph with SDK stores, tracking and execution options."""
+        from flowyml_light import Pipeline as LightPipeline
+        from flowyml_light._context import run_context
+        from flowyml.core.light_step import LightSDKStep
+
+        if not isinstance(definition, LightPipeline):
+            raise TypeError("from_light expects a flowyml_light.Pipeline")
+        name = options.pop("name", definition.name)
+        options["context"] = run_context(definition.context, options.get("context"))
+        artifacts = {port.name for port in definition.inputs} | set(definition.dag.asset_producers)
+        pipeline = cls.from_steps(
+            *(LightSDKStep(item, name, artifacts) for item in definition.steps),
+            name=name,
+            **options,
+        )
+        pipeline._light_definition = definition
         return pipeline
 
     def add_control_flow(self, control_flow: Any) -> "Pipeline":
@@ -602,7 +629,8 @@ class Pipeline:
         self.dag.build_edges()
 
         # Validate DAG structure (now returns errors + warnings)
-        validation_result = self.dag.validate()
+        light = getattr(self, "_light_definition", None)
+        validation_result = self.dag.validate({port.name for port in light.inputs}) if light else self.dag.validate()
 
         # Handle both old (list) and new (tuple) return formats
         if isinstance(validation_result, tuple):
@@ -672,14 +700,8 @@ class Pipeline:
         Returns:
             PipelineResult with validation info but no execution.
         """
-        return self.run(
-            inputs=inputs,
-            stack=stack,
-            env=env,
-            dry_run=True,
-            auto_start_ui=False,
-            **kwargs,
-        )
+        kwargs.update(dry_run=True, auto_start_ui=False)
+        return self.run(inputs=inputs, stack=stack, env=env, **kwargs)
 
     def run(
         self,
@@ -728,14 +750,88 @@ class Pipeline:
         Returns:
             PipelineResult with outputs and execution info
         """
+        if planning_active() and not dry_run:
+            raise ValueError(
+                "A pipeline entrypoint started a run during validation. Put the run() call under a __main__ guard.",
+            )
+
         import uuid
         from flowyml.core.orchestrator import LocalOrchestrator
         from flowyml.core.checkpoint import PipelineCheckpoint
         from flowyml.utils.config import get_config
+        from flowyml.utils.run_logs import checkpoint_root
         from flowyml.plugins.integration import get_integration
 
         # Generate or use provided run_id
-        run_id = kwargs.pop("run_id", None) or str(uuid.uuid4())
+        requested_id = kwargs.pop("run_id", None)
+        run_id = requested_id or str(uuid.uuid4())
+        light = getattr(self, "_light_definition", None)
+        if light is not None and not dry_run:
+            from copy import copy
+            from flowyml_light._context import run_context
+
+            inputs = light.input_values(inputs)
+            # SDK runs attach mutable execution state. Give each promoted Light invocation its own context.
+            self = copy(self)
+            self.context = run_context(self.context, context)
+            if isinstance(context, Context):
+                context = context.to_dict()
+
+        resolved = None
+        definition = self._stack_definition
+        locked = stack is not None or env is not None
+        if locked:
+            resolved, definition = self._resolve_stack_arg(stack, env)
+            if resolved is None:
+                raise ValueError(f"No execution stack could be resolved for environment '{env}'")
+        elif not self._stack_locked:
+            try:
+                from flowyml.stacks.registry import get_active_stack
+            except ImportError:
+                pass
+            else:
+                resolved = get_active_stack()
+                if resolved is not None and resolved is not self.stack:
+                    definition = None
+
+        if definition:
+            try:
+                from flowyml.stacks.enterprise.policy import PolicyContext, PolicyEngine
+            except ImportError:
+                pass
+            else:
+                policy = PolicyContext(stack=definition, project_name=self.project_name, environment=env or self._env)
+                PolicyEngine().check(policy)
+
+        if dry_run:
+            # Validate the same plan without binding a preview stack to future executions.
+            self.build()
+            selected = resolved or self.stack
+            result = PipelineResult(run_id, self.name)
+            result.plan = {
+                "stack": getattr(selected, "name", "local"),
+                "steps": [node.name for node in self.dag.topological_sort()],
+            }
+            result.attach_configs(self._coerce_resource_config(resources), self._coerce_docker_config(docker_config))
+            result.state = result.status = "dry_run"
+            result.success = True
+            logging.getLogger(__name__).info(
+                "Validated pipeline %s on stack %s: %s",
+                self.name,
+                result.plan["stack"],
+                result.plan["steps"],
+            )
+            return result
+
+        self._stack_definition = definition
+        if resolved:
+            self._apply_stack(resolved, locked=locked)
+
+        if requested_id:
+            from flowyml.storage.sql import SQLMetadataStore
+
+            if isinstance(self.metadata_store, SQLMetadataStore):
+                self.metadata_store.check_run_project(run_id, self.project_name)
 
         # --- Transparent Experiment Tracking (dual-write) ---
         # Initialize plugin integration for external tracker forwarding.
@@ -783,40 +879,29 @@ class Pipeline:
                     e,
                 )
 
-        # Initialize checkpointing if enabled
-        if self.enable_checkpointing:
-            config = get_config()
-            checkpoint = PipelineCheckpoint(
-                run_id=run_id,
-                checkpoint_dir=str(config.checkpoint_dir),
-            )
-
-            # Check if we should resume from checkpoint
-            if checkpoint.exists():
-                checkpoint_data = checkpoint.load()
-                completed_steps = checkpoint_data.get("completed_steps", [])
-                if completed_steps:
-                    # Auto-resume: use checkpoint state
-                    if hasattr(self, "_display") and self._display:
-                        self._display.console.print(
-                            f"[yellow]📦 Resuming from checkpoint: {len(completed_steps)} steps already completed[/yellow]",
-                        )
-                    # Store checkpoint info for orchestrator
-                    self._checkpoint = checkpoint
-                    self._resume_from_checkpoint = True
-                    self._completed_steps_from_checkpoint = set(completed_steps)
-                else:
-                    self._checkpoint = checkpoint
-                    self._resume_from_checkpoint = False
-                    self._completed_steps_from_checkpoint = set()
-            else:
-                self._checkpoint = checkpoint
-                self._resume_from_checkpoint = False
-                self._completed_steps_from_checkpoint = set()
-        else:
-            self._checkpoint = None
-            self._resume_from_checkpoint = False
-            self._completed_steps_from_checkpoint = set()
+        checkpoint = kwargs.pop("_resume_checkpoint", None)
+        rewind = kwargs.pop("_checkpoint_rewind", None)
+        if checkpoint is None and self.enable_checkpointing:
+            root = checkpoint_root(get_config(), run_id, self.metadata_store, self.project_name)
+            checkpoint = PipelineCheckpoint(run_id, str(root))
+        state = checkpoint.load() if checkpoint else {}
+        if rewind is not None:
+            state = checkpoint.rewind(*rewind)
+        if state.get("completed_steps"):
+            # A previous checkpoint write may have failed while later steps succeeded.
+            # Those later results depend on work that must be repeated.
+            order = self._checkpoint_order(state["completed_steps"])
+            complete = set(state["completed_steps"])
+            pending = set(state.get("rerun_steps", []))
+            for index, name in enumerate(order):
+                if name not in complete and name not in pending:
+                    if complete.intersection(order[index + 1 :]):
+                        state = checkpoint.rewind(set(order[:index]), order[index:])
+                    break
+        self._checkpoint = checkpoint
+        self._completed_steps_from_checkpoint = set(state.get("completed_steps", [])) - {"pipeline_complete"}
+        self._resume_from_checkpoint = bool(self._completed_steps_from_checkpoint)
+        self._force_steps_from_checkpoint = set(state.get("rerun_steps", []))
 
         # Auto-start UI server if requested
         ui_url = None
@@ -824,62 +909,6 @@ class Pipeline:
         ui_start_failed = False
         if auto_start_ui:
             ui_url, run_url, ui_start_failed = self._ensure_ui_server(run_id)
-
-        # --- Unified Stack Resolution for this run ---
-        if stack is not None or env is not None:
-            resolved = self._resolve_stack_arg(stack, env)
-            if resolved:
-                self._apply_stack(resolved, locked=True)
-        elif not self._stack_locked:
-            active_stack = None
-            try:
-                from flowyml.stacks.registry import get_active_stack
-            except ImportError:
-                get_active_stack = None
-            if get_active_stack:
-                active_stack = get_active_stack()
-            if active_stack:
-                self._apply_stack(active_stack, locked=False)
-
-        # --- Enterprise Policy Validation ---
-        if self._stack_definition:
-            try:
-                from flowyml.stacks.enterprise.policy import PolicyEngine, PolicyContext
-
-                engine = PolicyEngine()
-                policy_ctx = PolicyContext(
-                    stack=self._stack_definition,
-                    project_name=getattr(self, "project_name", None),
-                    environment=env or self._env,
-                )
-                engine.check(policy_ctx)  # Raises PolicyViolationError on failure
-            except ImportError:
-                pass  # Enterprise module not loaded
-
-        # --- Dry Run: display plan and return early ---
-        if dry_run:
-            if not self._built:
-                self.build()
-
-            stack_info = "local (default)"
-            if self._stack_definition:
-                sd = self._stack_definition
-                stack_info = f"{sd.name} v{sd.version} (backend: {sd.backend})"
-            elif self.stack:
-                stack_info = getattr(self.stack, "name", str(type(self.stack).__name__))
-
-            import logging
-
-            logger = logging.getLogger(__name__)
-            logger.info(f"🔍 Dry run: Pipeline '{self.name}'")
-            logger.info(f"   Stack: {stack_info}")
-            logger.info(f"   Steps: {[s.name for s in self.steps]}")
-            logger.info("   DAG validated: ✓")
-            logger.info("   Policy check: ✓")
-
-            result = PipelineResult(run_id, self.name)
-            result.status = "dry_run"
-            return result
 
         # Determine orchestrator
         # Priority: 1) Explicit orchestrator parameter, 2) Stack orchestrator, 3) Default LocalOrchestrator
@@ -957,6 +986,7 @@ class Pipeline:
             wrapper.attach_configs(resource_config, docker_cfg)
             wrapper.mark_submitted(result.job_id)
             wrapper.submission_result = result
+            wrapper.submission_metadata = result.metadata.copy()
             if display:
                 meta = result.metadata or {}
                 mode = meta.get("mode", "single_job")
@@ -1033,7 +1063,7 @@ class Pipeline:
             result.attach_configs(resource_config, docker_cfg)
 
         # --- End External Tracker Run (dual-write) ---
-        if integration is not None:
+        if integration is not None and not getattr(result, "_superseded", False):
             try:
                 is_success = getattr(result, "success", False)
                 integration.on_pipeline_end(
@@ -1049,6 +1079,33 @@ class Pipeline:
                 )
 
         return result
+
+    def _checkpoint_order(self, history=()) -> list[str]:
+        from flowyml.core.step_grouping import StepGroup, get_execution_units
+
+        self.build()
+        scheduled = [
+            name
+            for unit in get_execution_units(self.dag, self.steps)
+            for name in (unit.execution_order if isinstance(unit, StepGroup) else [unit.name])
+        ]
+        if not history:
+            return scheduled
+        # Conditional branches can be added during execution. Preserve their position
+        # after the step that triggered them when selecting a saved rerun boundary.
+        scheduled_names = set(scheduled)
+        branches = {}
+        parent = None
+        for name in history:
+            if name in scheduled_names:
+                parent = name
+            elif name != "pipeline_complete":
+                branches.setdefault(parent, []).append(name)
+        ordered = list(branches.get(None, []))
+        for name in scheduled:
+            ordered.append(name)
+            ordered.extend(branches.get(name, []))
+        return ordered
 
     def rerun(
         self,
@@ -1076,11 +1133,12 @@ class Pipeline:
         """
         from flowyml.core.checkpoint import PipelineCheckpoint
         from flowyml.utils.config import get_config
+        from flowyml.utils.run_logs import checkpoint_root
 
         config = get_config()
         checkpoint = PipelineCheckpoint(
             run_id=run_id,
-            checkpoint_dir=str(config.checkpoint_dir),
+            checkpoint_dir=str(checkpoint_root(config, run_id, self.metadata_store, self.project_name)),
         )
 
         if not checkpoint.exists():
@@ -1089,36 +1147,18 @@ class Pipeline:
                 "Cannot resume — run the pipeline fresh with pipeline.run() instead.",
             )
 
-        # Determine which steps to skip
-        completed = checkpoint.get_completed_steps()
-
-        if from_step:
-            # Skip only steps that come before from_step
-            steps_to_skip = set()
-            for step_name in completed:
-                if step_name == from_step:
-                    break
-                steps_to_skip.add(step_name)
-        else:
-            # Skip all completed steps (resume from first non-completed)
-            steps_to_skip = set(completed) - {"pipeline_complete"}
-
-        # Set checkpoint state on pipeline for orchestrator to use
-        self._checkpoint = checkpoint
-        self._resume_from_checkpoint = True
-        self._completed_steps_from_checkpoint = steps_to_skip
-
-        import logging
-
-        logger = logging.getLogger("flowyml.checkpoint")
-        logger.info(
-            f"Re-running pipeline '{self.name}' from run '{run_id}'. "
-            f"Skipping {len(steps_to_skip)} completed step(s)."
-            + (f" Starting from step '{from_step}'." if from_step else ""),
-        )
-
-        # Run with the checkpoint state already configured
-        return self.run(run_id=run_id, **kwargs)
+        rewind = None
+        if from_step is not None:
+            history = checkpoint.get_completed_steps()
+            order = self._checkpoint_order(history)
+            if from_step not in order:
+                raise ValueError(f"Unknown starting step '{from_step}' in pipeline '{self.name}'")
+            # Independent branches can have several valid topological orders. A
+            # previously completed boundary follows the order of the original run.
+            sequence = history if from_step in history else order
+            keep = set(sequence[: sequence.index(from_step)])
+            rewind = keep, set(order) - keep
+        return self.run(run_id=run_id, _resume_checkpoint=checkpoint, _checkpoint_rewind=rewind, **kwargs)
 
     def to_definition(self) -> dict:
         """Serialize pipeline to definition for storage and reconstruction."""
@@ -1180,16 +1220,19 @@ class Pipeline:
         from pathlib import Path
 
         try:
-            from flowyml.ui.utils import is_ui_running, get_ui_host_port
+            from flowyml.ui.utils import build_run_url, is_ui_running, get_ui_host_port
         except ImportError:
             return None, None, False
 
         host, port = get_ui_host_port()
         url = f"http://{host}:{port}"
 
+        project = self.project_name if self.project_name is not None else getattr(self.metadata_store, "project", None)
+        run_url = build_run_url(url, run_id, project or "")
+
         # Check if already running
         if is_ui_running(host, port):
-            return url, f"{url}/runs/{run_id}", False
+            return url, run_url, False
 
         # Try to start the UI server as a background subprocess
         try:
@@ -1245,7 +1288,7 @@ class Pipeline:
                 pid_file.parent.mkdir(parents=True, exist_ok=True)
                 pid_file.write_text(f"{process.pid}\n{host}\n{port}")
 
-                return url, f"{url}/runs/{run_id}", False
+                return url, run_url, False
             else:
                 # Server didn't start, kill the process and show guidance
                 process.terminate()
@@ -1446,23 +1489,56 @@ class Pipeline:
                     run_id=result.run_id,
                     pipeline_name=self.name,
                     parameters=context_params,
+                    runs_dir=self.runs_dir,
+                    file_record=self._file_record(result),
                 )
                 if all_metrics:
                     run.log_metrics(all_metrics)
-                run.complete(status="success" if result.success else "failed")
+                run.complete(status="success" if result.success else result.state)
 
             except Exception as e:
                 import warnings
 
                 warnings.warn(f"Failed to log experiment metrics: {e}", stacklevel=2)
 
-    def _save_run(self, result: PipelineResult) -> None:
-        """Save run results to disk and metadata database."""
-        # Save to JSON file
-        run_file = self.runs_dir / f"{result.run_id}.json"
-        with open(run_file, "w") as f:
-            json.dump(result.to_dict(), f, indent=2)
+    def _observable_steps(self):
+        """Include declared conditional branches that live outside the static DAG."""
+        from flowyml.core.conditional import If
+        from flowyml.core.step import Step
 
+        steps = {step.name: step for step in self.steps}
+        for flow in self.control_flows:
+            if isinstance(flow, If):
+                for branch in (flow.then_step, flow.else_step):
+                    if branch is not None:
+                        name = getattr(branch, "name", None) or branch.__name__
+                        if name not in steps:
+                            steps[name] = branch if isinstance(branch, Step) else Step(func=branch, name=name)
+        return steps.values()
+
+    def _file_record(self, result: PipelineResult) -> dict:
+        from flowyml.storage.remote import RemoteMetadataStore
+        from flowyml.tracking.runs import adopt_previous_snapshot
+        from flowyml.utils.run_logs import scope_run_files
+
+        project = self.project_name
+        if project is None and isinstance(self.metadata_store, RemoteMetadataStore):
+            project = self.metadata_store.project
+        run = scope_run_files(
+            {
+                "run_id": result.run_id,
+                "run_file_id": result.run_file_id,
+                "start_time": result.start_time.isoformat(),
+                "remote_job_id": result.remote_job_id,
+                "project": project,
+            },
+            self.metadata_store,
+        )
+        adopt_previous_snapshot(run, self.metadata_store, self.runs_dir / (result.run_id + ".json"))
+        return run
+
+    def _run_metadata(self, result: PipelineResult, running_steps=()) -> dict:
+        """Build the same dashboard record during execution and at completion."""
         # Serialize DAG structure for UI
         dag_data = {
             "nodes": [
@@ -1486,7 +1562,7 @@ class Pipeline:
 
         # Collect step metadata including source code
         steps_metadata = {}
-        for step in self.steps:
+        for step in self._observable_steps():
             step_result = result.step_results.get(step.name)
             steps_metadata[step.name] = {
                 "success": step_result.success if step_result else False,
@@ -1501,17 +1577,36 @@ class Pipeline:
                 "execution_group": step.execution_group,
                 "resources": step.resources.to_dict() if hasattr(step.resources, "to_dict") else step.resources,
             }
+            if step_result:
+                status = step_result.status
+                if getattr(step_result, "telemetry", None):
+                    steps_metadata[step.name]["telemetry"] = step_result.telemetry
+                if step_result.artifact_uri or step_result.artifact_uris:
+                    steps_metadata[step.name].update(
+                        artifact_uri=step_result.artifact_uri,
+                        artifact_uris=step_result.artifact_uris,
+                    )
+            elif step.name in running_steps:
+                status = "running"
+            elif result.state == "submitted":
+                status = "submitted"
+            else:
+                status = "pending" if result.state in {"running", "pending"} else "skipped"
+            steps_metadata[step.name]["status"] = status
 
         # Save to metadata database for UI
         metadata = {
+            **result.submission_metadata,
             "run_id": result.run_id,
+            "run_file_id": result.run_file_id,
             "pipeline_name": result.pipeline_name,
+            "stack_name": getattr(self.stack, "name", None),
             "status": result.state,
             "start_time": result.start_time.isoformat(),
             "end_time": result.end_time.isoformat() if result.end_time else None,
             "duration": result.duration_seconds,
             "success": result.success,
-            "context": self.context._params if hasattr(self.context, "_params") else {},
+            "context": json.loads(json.dumps(self.context.to_dict(), default=str)),
             "steps": steps_metadata,
             "dag": dag_data,
             "resources": result.resource_config.to_dict()
@@ -1523,50 +1618,78 @@ class Pipeline:
             "remote_job_id": result.remote_job_id,
             "project": getattr(self, "project_name", None),  # Include project for stats tracking
         }
-        self.metadata_store.save_run(result.run_id, metadata)
+        if result.remote_job_id and result.submission_metadata.get("platform"):
+            metadata["is_remote"] = True
+            metadata["remote_platform"] = result.submission_metadata["platform"]
+        return metadata
+
+    def _save_run(self, result: PipelineResult) -> None:
+        """Save run results to disk and metadata database."""
+        from flowyml.core.executor import local_attempt
+        from flowyml.tracking.runs import write_scoped_snapshot
+
+        metadata = self._run_metadata(result)
+        run = self._file_record(result)
+        attempt = local_attempt(result.run_id)
+        if attempt:
+            if not attempt.save(metadata):
+                result._superseded = True
+                return
+        else:
+            self.metadata_store.save_run(result.run_id, metadata)
+
+        # Save to JSON file
+        run_file = self.runs_dir / f"{result.run_id}.json"
+        write_scoped_snapshot(run, result.to_dict(), run_file, claim=True)
+
+        from flowyml.storage.run_stores import remember_run_store
+
+        remember_run_store(self.metadata_store)
 
         # Automatic experiment tracking: Extract Metrics and log to experiments
         self._log_experiment_metrics(result)
 
         # Save artifacts and metrics
+        from flowyml.core.step import named_outputs
+        from flowyml.storage.artifacts import LocalArtifactStore, step_artifact_id
+
+        definitions = {step.name: step for step in self._observable_steps()}
+        artifact_store = getattr(self.stack, "artifact_store", None)
         for step_name, step_result in result.step_results.items():
             if step_result.success and step_result.output is not None:
-                # Find step definition to get output names
-                step_def = next((s for s in self.steps if s.name == step_name), None)
-                output_names = step_def.outputs if step_def else []
-
-                # Normalize outputs to a dictionary
-                outputs_to_save = {}
-
-                # Case 1: Dictionary output (common for metrics)
+                step_def = definitions.get(step_name)
+                output_names = step_def.outputs if step_def else list(step_result.artifact_uris)
+                outputs_to_save = named_outputs(output_names or [f"{step_name}_output"], step_result.output)
                 if isinstance(step_result.output, dict):
-                    # If step has defined outputs, try to map them
-                    if output_names and len(output_names) == 1:
-                        outputs_to_save[output_names[0]] = step_result.output
-                    else:
-                        # Otherwise treat keys as output names if they match, or just save whole dict
-                        outputs_to_save[f"{step_name}_output"] = step_result.output
-
-                    # Also save individual numeric values as metrics
                     for k, v in step_result.output.items():
                         if isinstance(v, (int, float)):
                             self.metadata_store.save_metric(result.run_id, k, float(v))
 
-                # Case 2: Tuple/List output matching output names
-                elif isinstance(step_result.output, (list, tuple)) and len(output_names) == len(
-                    step_result.output,
-                ):
-                    for name, val in zip(output_names, step_result.output, strict=False):
-                        outputs_to_save[name] = val
-
-                # Case 3: Single output
-                else:
-                    name = output_names[0] if output_names else f"{step_name}_output"
-                    outputs_to_save[name] = step_result.output
-
                 # Save artifacts
                 for name, value in outputs_to_save.items():
-                    artifact_id = f"{result.run_id}_{step_name}_{name}"
+                    if value is None:
+                        continue
+                    artifact_id = step_artifact_id(result.run_id, step_name, name)
+                    uri = step_result.artifact_uris.get(name)
+                    location = {"artifact_uri": uri, "path": uri, "project": self.project_name, "output_name": name}
+                    if uri and isinstance(artifact_store, LocalArtifactStore):
+                        saved = artifact_store.get_metadata(uri) or {}
+                        location.update(
+                            storage="local",
+                            size_bytes=artifact_store.size(uri),
+                            materializer=saved.get("flowyml_materializer") or saved.get("serializer"),
+                        )
+                    if isinstance(value, (str, Path)) and len(str(value)) < 255:
+                        # A step explicitly returning a file has always exposed that file
+                        # for download. Its Python return value is independently reloadable.
+                        try:
+                            source = Path(value)
+                            if source.is_file():
+                                location.update(path=str(source.resolve()), size_bytes=source.stat().st_size)
+                            elif not uri:
+                                location["path"] = str(value)
+                        except (OSError, ValueError):
+                            pass
 
                     # Check if it's a flowyml Asset
                     is_asset = hasattr(value, "metadata") and hasattr(value, "data")
@@ -1600,7 +1723,7 @@ class Pipeline:
                             "type": asset_type,
                             "run_id": result.run_id,
                             "step": step_name,
-                            "path": None,
+                            **location,
                             "value": data_value if isinstance(data_value, str) else None,
                             "created_at": datetime.now().isoformat(),
                             "properties": props,
@@ -1630,14 +1753,16 @@ class Pipeline:
                             "type": type(value).__name__,
                             "run_id": result.run_id,
                             "step": step_name,
-                            "path": str(value) if isinstance(value, (str, Path)) and len(str(value)) < 255 else None,
+                            **location,
                             "value": str(value)[:1000],  # Preview
                             "created_at": datetime.now().isoformat(),
                         }
                         self.metadata_store.save_artifact(artifact_id, artifact_metadata)
 
                         # Save single value metric if applicable
-                        if isinstance(value, (int, float)):
+                        if isinstance(value, (int, float)) and (
+                            not isinstance(step_result.output, dict) or name not in step_result.output
+                        ):
                             self.metadata_store.save_metric(result.run_id, name, float(value))
 
     def _sanitize_for_json(self, obj: Any) -> Any:
@@ -1750,24 +1875,29 @@ class Pipeline:
         Returns:
             Schedule object
         """
+        from flowyml.core.schedule_target import ScheduledPipeline
         from flowyml.core.scheduler import PipelineScheduler
 
-        scheduler = PipelineScheduler()
-
-        if schedule_type == "cron":
-            return scheduler.schedule_cron(self.name, self.run, str(value), **kwargs)
-        elif schedule_type == "interval":
-            return scheduler.schedule_interval(self.name, self.run, seconds=int(value), **kwargs)
-        elif schedule_type == "daily":
-            if isinstance(value, str) and ":" in value:
-                h, m = map(int, value.split(":"))
-                return scheduler.schedule_daily(self.name, self.run, hour=h, minute=m, **kwargs)
-            else:
-                raise ValueError("Daily schedule value must be 'HH:MM'")
-        elif schedule_type == "hourly":
-            return scheduler.schedule_hourly(self.name, self.run, minute=int(value), **kwargs)
+        scheduler = kwargs.pop("scheduler", None)
+        owned = scheduler is None
+        if owned:
+            scheduler = getattr(self, "_schedule_service", None) or PipelineScheduler()
+            self._schedule_service = scheduler
+        stack = kwargs.pop("stack", None)
+        source = getattr(self, "_source_module", "") or ""
+        if ":" in source and source.partition(":")[0] != "__main__":
+            module, attribute = source.rsplit(":", 1)
+            target = ScheduledPipeline(self.name, str(Path.cwd().resolve()), stack, module, attribute)
         else:
-            raise ValueError(f"Unknown schedule type: {schedule_type}")
+            # An in-memory pipeline can share a name with different project code.
+            # Only its creating process can safely execute the original object.
+            def target():
+                return self.run(stack=stack, auto_start_ui=False)
+
+        item = scheduler.register(self.name, target, schedule_type, value, **kwargs)
+        if owned:
+            scheduler.start()
+        return item
 
     def check_cache(self) -> dict[str, Any] | None:
         """Check if a successful run of this pipeline already exists.

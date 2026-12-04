@@ -1,9 +1,11 @@
 """Test suite for executor functionality."""
 
 import unittest
+from unittest.mock import patch
+
 from flowyml import Pipeline, step
-from flowyml.core.executor import LocalExecutor
 from flowyml.core.context import Context
+from flowyml.core.executor import LocalExecutor, local_stop_scope
 from tests.base import BaseTestCase
 
 
@@ -39,8 +41,37 @@ class TestExecutor(BaseTestCase):
         p = Pipeline("failure_test")
         p.add_step(failing_step)
 
-        result = p.run()
+        result = p.run(auto_start_ui=False)
         self.assertFalse(result.success)
+        self.assertEqual(result.step_results["failing_step"].retries, 0)
+
+    def test_executor_counts_only_additional_attempts_on_failure(self):
+        attempts = 0
+
+        @step(retry=2)
+        def unavailable():
+            nonlocal attempts
+            attempts += 1
+            raise ConnectionError("unavailable")
+
+        with patch("flowyml.core.executor.time.sleep"):
+            result = LocalExecutor().execute_step(unavailable, {}, {})
+
+        self.assertFalse(result.success)
+        self.assertEqual(attempts, 3)
+        self.assertEqual(result.retries, 2)
+
+    def test_executor_excludes_a_retry_cancelled_during_backoff(self):
+        @step(retry=2)
+        def unavailable():
+            raise ConnectionError("unavailable")
+
+        with local_stop_scope(None, "retry-test", None) as stop:
+            with patch("flowyml.core.executor.time.sleep", side_effect=lambda _: stop.signal.set()):
+                result = LocalExecutor().execute_step(unavailable, {}, {})
+
+        self.assertTrue(result.stopped)
+        self.assertEqual(result.retries, 0)
 
     def test_executor_with_multiple_steps(self):
         """Test executor with multiple sequential steps."""

@@ -1,203 +1,175 @@
-import React, { useEffect, useState, useMemo } from 'react';
-import { fetchApi, getWebSocketUrl } from '../../../utils/api';
+import React, { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { requestRunData, useRunResource } from './useRunResource';
+import { RunLogs } from '../../../components/RunLogs';
+import { ExecutionStatus } from '../../../components/ui/ExecutionStatus';
+import { isTerminalRunStatus, needsRunRefresh, platformName, stepStatus } from '../../../utils/runStatus';
 import { downloadArtifactById } from '../../../utils/downloads';
-import { useParams, Link } from 'react-router-dom';
+import { useParams, useNavigate, useSearchParams, Link } from 'react-router-dom';
+import { runApiPath, runPath } from '../../../utils/runPath';
+import { useProject } from '../../../contexts/ProjectContext';
 import { CheckCircle, XCircle, Clock, Calendar, Package, ArrowRight, BarChart2, FileText, Database, Box, ChevronRight, Activity, Layers, Code2, Terminal, Info, X, Maximize2, TrendingUp, TrendingDown, Download, ArrowDownCircle, ArrowUpCircle, Tag, Zap, AlertCircle, FolderPlus, Cloud, Server, LineChart, Minimize2, RefreshCw } from 'lucide-react';
 import { Card } from '../../../components/ui/Card';
 import { Badge } from '../../../components/ui/Badge';
 import { Button } from '../../../components/ui/Button';
 import { formatDate } from '../../../utils/date';
 import { motion, AnimatePresence } from 'framer-motion';
-import { ArtifactViewer } from '../../../components/ArtifactViewer';
 import { PipelineGraph } from '../../../components/PipelineGraph';
 import { ProjectSelector } from '../../../components/ProjectSelector';
 import { CodeSnippet } from '../../../components/ui/CodeSnippet';
-import { TrainingMetricsPanel } from '../../../components/TrainingMetricsPanel';
-import { TrainingHistoryChart } from '../../../components/TrainingHistoryChart';
 import { RunMetaPanel } from '../../../components/RunMetaPanel';
 import { useAIContext } from '../../../hooks/useAIContext';
 
+const TrainingMetricsPanel = lazy(() => import('../../../components/TrainingMetricsPanel'));
+const TrainingHistoryChart = lazy(() => import('../../../components/TrainingHistoryChart'));
+const ArtifactViewer = lazy(() => import('../../../components/ArtifactViewer').then(module => ({ default: module.ArtifactViewer })));
+const stoppingStatuses = new Set(['stopping', 'canceling', 'cancelling']);
+
 export function RunDetails() {
     const { runId } = useParams();
-    const [run, setRun] = useState(null);
-    const [artifacts, setArtifacts] = useState([]);
-    const [metrics, setMetrics] = useState([]);
-    const [loading, setLoading] = useState(true);
-    const [selectedStep, setSelectedStep] = useState(null);
+    const [params] = useSearchParams();
+    const project = params.has('project') ? params.get('project') || null : undefined;
+    return <RunDetailView key={runPath(runId, project)} runId={runId} requestedProject={project} />;
+}
+
+function RunDetailView({ runId, requestedProject }) {
+    const navigate = useNavigate();
+    const { selectProject } = useProject();
+    const metadata = useRunResource(runApiPath(runId, requestedProject), 'Run refresh', needsRunRefresh,
+        { missing: 'Run not found.' });
+    const run = metadata.data;
+    const project = requestedProject === undefined ? run?.project : requestedProject;
+    const isPolling = Boolean(run && needsRunRefresh(run));
+    const artifactRequest = useRunResource(run && runApiPath(runId, project, '/artifacts'), 'Artifacts refresh', isPolling, { field: 'artifacts' });
+    const metricRequest = useRunResource(run && runApiPath(runId, project, '/metrics'), 'Metrics refresh', isPolling, { field: 'metrics' });
+    const historyRequest = useRunResource(run && runApiPath(runId, project, '/training-history'), 'Training history refresh', isPolling);
+    const artifacts = (artifactRequest.data || []).map(asset => asset.project === undefined ? { ...asset, project } : asset);
+    const metrics = metricRequest.data || [];
+    const [chosenStep, setSelectedStep] = useState(null);
+    const selectedStep = run?.steps?.[chosenStep] ? chosenStep : Object.keys(run?.steps || {})[0];
+    const [showJobLog, setShowJobLog] = useState(false);
     const [activeTab, setActiveTab] = useState('overview');
     const [selectedArtifact, setSelectedArtifact] = useState(null);
-    const [cloudStatus, setCloudStatus] = useState(null);
-    const [isPolling, setIsPolling] = useState(false);
-    const [stopping, setStopping] = useState(false);
-    const [stepLogs, setStepLogs] = useState({});
+    const [sendingStop, setSendingStop] = useState(false);
+    const [acceptedStatus, setAcceptedStatus] = useState(null);
+    const [stopError, setStopError] = useState('');
+    const [projectError, setProjectError] = useState('');
     const [stepPanelExpanded, setStepPanelExpanded] = useState(false);
-    const [hasTrainingHistory, setHasTrainingHistory] = useState(false);
+    const stopRequest = useRef(null);
+    const projectRequest = useRef(null);
+    const status = isTerminalRunStatus(run?.status) ? run.status : acceptedStatus || run?.status;
+    const stopRequested = stoppingStatuses.has(status?.toLowerCase());
+
+    useEffect(() => {
+        if (project !== undefined) selectProject(project);
+        if (requestedProject === undefined && project !== undefined) {
+            navigate(runPath(runId, project), { replace: true });
+        }
+    }, [project, requestedProject, runId, navigate, selectProject]);
+
+    useEffect(() => {
+        if (stoppingStatuses.has(run?.status?.toLowerCase())) setAcceptedStatus('stopping');
+        if (isTerminalRunStatus(run?.status)) setStopError('');
+    }, [run?.status]);
+
+    useEffect(() => () => {
+        stopRequest.current?.abort();
+        projectRequest.current?.abort();
+        stopRequest.current = null;
+        projectRequest.current = null;
+    }, []);
 
     // Share run context with AI assistant
     useAIContext({
         pageType: 'run',
-        resourceId: runId,
+        resourceId: run?.run_id,
+        project,
         includeLogs: true,
         includeCode: true,
         includeMetrics: true
     });
 
     const handleStopRun = async () => {
+        if (stopRequest.current || stopRequested || isTerminalRunStatus(status)) return;
         if (!confirm('Are you sure you want to stop this run?')) return;
-
-        setStopping(true);
+        const request = new AbortController();
+        stopRequest.current = request;
+        let accepted = false;
+        setSendingStop(true);
+        setStopError('');
         try {
-            await fetchApi(`/api/runs/${runId}/stop`, {
-                method: 'POST'
-            });
-            // Refresh run data
-            const res = await fetchApi(`/api/runs/${runId}`);
-            const data = await res.json();
-            setRun(data);
+            const result = await requestRunData(runApiPath(runId, project, '/stop'), 'Stop request', request, { method: 'POST' });
+            if (stopRequest.current !== request) return;
+            accepted = true;
+            setAcceptedStatus(isTerminalRunStatus(result?.run_status) ? result.run_status : 'stopping');
         } catch (error) {
-            console.error('Failed to stop run:', error);
-            alert('Failed to stop run');
+            if (stopRequest.current !== request) return;
+            setStopError(error.message || 'Unable to stop this run.');
         } finally {
-            setStopping(false);
+            if (stopRequest.current === request) {
+                if (!accepted) stopRequest.current = null;
+                setSendingStop(false);
+                metadata.refresh();
+            }
         }
     };
 
-    const handleProjectUpdate = async (newProject) => {
+    const handleProjectUpdate = async newProject => {
+        projectRequest.current?.abort();
+        const request = new AbortController();
+        projectRequest.current = request;
+        setProjectError('');
         try {
-            await fetchApi(`/api/runs/${runId}/project`, {
+            await requestRunData(runApiPath(runId, project, '/project'), 'Project update', request, {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ project_name: newProject })
+                body: JSON.stringify({ project_name: newProject }),
             });
-            setRun(prev => ({ ...prev, project: newProject }));
+            if (projectRequest.current !== request) return;
+            navigate(runPath(runId, newProject), { replace: true });
         } catch (error) {
-            console.error('Failed to update project:', error);
+            if (projectRequest.current === request) setProjectError(error.message || 'Unable to update project.');
+        } finally {
+            if (projectRequest.current === request) projectRequest.current = null;
         }
     };
 
-    // Fetch cloud status for remote runs
-    useEffect(() => {
-        if (!run) return;
+    function handleRefresh() {
+        metadata.refresh();
+        artifactRequest.refresh();
+        metricRequest.refresh();
+        historyRequest.refresh();
+    }
 
-        const fetchCloudStatus = async () => {
-            try {
-                const res = await fetchApi(`/api/runs/${runId}/cloud-status`);
-                const data = await res.json();
-                setCloudStatus(data);
-
-                // Continue polling if run is remote and not finished
-                if (data.is_remote && data.cloud_status && !data.cloud_status.is_finished) {
-                    setIsPolling(true);
-                } else {
-                    setIsPolling(false);
-                }
-            } catch (error) {
-                console.error('Failed to fetch cloud status:', error);
-                setIsPolling(false);
-            }
-        };
-
-        fetchCloudStatus();
-
-        // Poll every 5 seconds if remote and not finished
-        let interval;
-        if (isPolling) {
-            interval = setInterval(fetchCloudStatus, 5000);
-        }
-
-        return () => {
-            if (interval) clearInterval(interval);
-        };
-    }, [runId, run, isPolling]);
-
-    useEffect(() => {
-        const fetchData = async () => {
-            try {
-                const [runRes, assetsRes] = await Promise.all([
-                    fetchApi(`/api/runs/${runId}`),
-                    fetchApi(`/api/assets/?run_id=${runId}`)
-                ]);
-
-                const runData = await runRes.json();
-                const assetsData = await assetsRes.json();
-
-                let metricsData = [];
-                try {
-                    const mRes = await fetchApi(`/api/runs/${runId}/metrics`);
-                    if (mRes.ok) {
-                        const mJson = await mRes.json();
-                        metricsData = mJson.metrics || [];
-                    }
-                } catch (e) {
-                    console.warn("Failed to fetch metrics", e);
-                }
-
-                setRun(runData);
-                setArtifacts(assetsData.assets || []);
-                setMetrics(metricsData);
-
-                // Auto-select first step
-                if (runData.steps && Object.keys(runData.steps).length > 0) {
-                    setSelectedStep(Object.keys(runData.steps)[0]);
-                }
-
-                setLoading(false);
-            } catch (err) {
-                console.error(err);
-                setLoading(false);
-            }
-        };
-
-        fetchData();
-    }, [runId]);
-
-    if (loading) return (
+    if (!run && !metadata.error) return (
         <div className="flex items-center justify-center h-96">
-            <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-primary-600"></div>
+            <div role="status" aria-label="Loading run" className="animate-spin rounded-full h-12 w-12 border-b-2 border-primary-600"></div>
         </div>
     );
 
-    if (!run) return <div className="p-8 text-center text-slate-500">Run not found</div>;
+    if (!run) return (
+        <div className="p-8 text-center text-slate-500">
+            <p role="status">{metadata.error}</p>
+            {metadata.projectChoices.length > 0 && (
+                <ul aria-label="Projects containing this run" className="mt-4 space-y-2">
+                    {metadata.projectChoices.map(owner => (
+                        <li key={JSON.stringify(owner)}><Link className="text-primary-600 underline" to={runPath(runId, owner)}>
+                            {owner || 'Unassigned'}
+                        </Link></li>
+                    ))}
+                </ul>
+            )}
+            <Button className="mt-3" variant="outline" onClick={metadata.refresh} disabled={metadata.loading}>Retry</Button>
+        </div>
+    );
 
-    const statusVariant =
-        run.status === 'completed' ? 'success' :
-            run.status === 'failed' ? 'danger' : 'warning';
-
+    const steps = Object.values(run.steps || {});
+    const jobScoped = steps.length > 0 && steps.every(step => step.status_scope === 'job');
     const selectedStepData = selectedStep ? run.steps?.[selectedStep] : null;
     const selectedStepArtifacts = artifacts.filter(a => a.step === selectedStep);
-    const selectedStepMetrics = metrics.filter(m => m.step === selectedStep || m.name.startsWith(selectedStep));
+    const selectedStepMetrics = metrics.filter(metric => typeof metric.step === 'string' && run.steps?.[metric.step]
+        ? metric.step === selectedStep
+        : typeof metric.name === 'string' && metric.name.startsWith(selectedStep));
 
-    const handleRefresh = async () => {
-        setLoading(true);
-        try {
-            const [runRes, assetsRes] = await Promise.all([
-                fetchApi(`/api/runs/${runId}`),
-                fetchApi(`/api/assets/?run_id=${runId}`)
-            ]);
-            const runData = await runRes.json();
-            const assetsData = await assetsRes.json();
-            let metricsData = [];
-            try {
-                const mRes = await fetchApi(`/api/runs/${runId}/metrics`);
-                if (mRes.ok) {
-                    const mJson = await mRes.json();
-                    metricsData = mJson.metrics || [];
-                }
-            } catch (e) {
-                console.warn("Failed to fetch metrics", e);
-            }
-            setRun(runData);
-            setArtifacts(assetsData.assets || []);
-            setMetrics(metricsData);
-            if (runData.steps && Object.keys(runData.steps).length > 0 && !selectedStep) {
-                setSelectedStep(Object.keys(runData.steps)[0]);
-            }
-        } catch (err) {
-            console.error(err);
-        } finally {
-            setLoading(false);
-        }
-    };
 
     return (
         <div className="space-y-6">
@@ -210,19 +182,20 @@ export function RunDetails() {
                         <span className="text-sm text-slate-900 dark:text-white font-medium truncate">{run.run_id}</span>
                     </div>
                     <h2 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white flex items-center gap-3">
-                        <div className={`w-3 h-3 rounded-full shrink-0 ${run.status === 'completed' ? 'bg-emerald-500' : run.status === 'failed' ? 'bg-rose-500' : 'bg-amber-500'}`} />
+                        <div className={`w-3 h-3 rounded-full shrink-0 ${status === 'completed' ? 'bg-emerald-500' : status === 'failed' ? 'bg-rose-500' : 'bg-amber-500'}`} />
                         Run: <span className="font-mono text-slate-500 truncate">{run.run_id?.substring(0, 8) || runId?.substring(0, 8) || 'N/A'}</span>
                     </h2>
                     <p className="text-slate-500 dark:text-slate-400 mt-1 flex items-center gap-2 flex-wrap">
                         <Layers size={16} />
                         Pipeline: <span className="font-medium text-slate-700 dark:text-slate-200">{run.pipeline_name}</span>
-                        {cloudStatus?.is_remote && (
+                        {run.is_remote && (
                             <Badge variant="secondary" className="text-xs bg-blue-50 dark:bg-blue-900/20 text-blue-600 dark:text-blue-400 flex items-center gap-1">
                                 <Cloud size={12} />
-                                {cloudStatus.orchestrator_type}
+                                {platformName(run.remote_platform)}
                             </Badge>
                         )}
-                        {cloudStatus?.is_remote && isPolling && (
+                        {(run.cloud_sync_error || run.cloud_sync_pending) && <span role="status" className="text-xs text-amber-700 dark:text-amber-400">{run.cloud_sync_error || run.cloud_sync_pending}</span>}
+                        {run.is_remote && isPolling && (
                             <span className="text-xs text-amber-600 flex items-center gap-1 animate-pulse">
                                 <Activity size={12} />
                                 Live
@@ -232,56 +205,75 @@ export function RunDetails() {
                 </div>
                 <div className="flex flex-col items-start sm:items-end gap-2 shrink-0">
                     <div className="flex items-center gap-2 flex-wrap">
-                        <Button variant="outline" size="sm" onClick={handleRefresh} disabled={loading}>
-                            <RefreshCw size={14} className={`mr-1.5 ${loading ? 'animate-spin' : ''}`} />
+                        <Button variant="outline" size="sm" onClick={handleRefresh} disabled={metadata.loading}>
+                            <RefreshCw size={14} className={`mr-1.5 ${metadata.loading ? 'animate-spin' : ''}`} />
                             Refresh
                         </Button>
                         <ProjectSelector currentProject={run.project} onUpdate={handleProjectUpdate} />
-                        <Badge variant={statusVariant} className="text-sm px-4 py-1.5 uppercase tracking-wide shadow-sm">
-                            {cloudStatus?.cloud_status?.status || run.status}
-                        </Badge>
+                        <span role="status" aria-label="Run status"><ExecutionStatus status={status} /></span>
                     </div>
                     <span className="text-xs text-slate-400 font-mono">ID: {run.run_id}</span>
-                    {run.status === 'running' && (
+                    {status && !isTerminalRunStatus(status) && (
                         <Button
                             variant="danger"
                             size="sm"
                             onClick={handleStopRun}
-                            disabled={stopping}
+                            disabled={sendingStop || stopRequested}
                             className="mt-2"
                         >
-                            {stopping ? 'Stopping...' : 'Stop Run'}
+                            {sendingStop ? 'Sending stop request…' : stopRequested ? 'Stop requested' : stopError ? 'Retry stop' : 'Stop Run'}
                         </Button>
                     )}
                 </div>
             </div>
+
+            {stopError && <p role="alert" className="text-sm text-rose-700 dark:text-rose-400">{stopError}</p>}
+            {projectError && <p role="alert" className="text-sm text-rose-700 dark:text-rose-400">{projectError}</p>}
+            <SectionIssue request={metadata} label="run status" />
+            <SectionIssue request={artifactRequest} label="artifacts" />
+            <SectionIssue request={metricRequest} label="metrics" />
+
+            {run.status === 'failed' && run.error && (
+                <div role="status" className="rounded-lg border border-rose-200 bg-rose-50 p-4 text-rose-700 dark:border-rose-900 dark:bg-rose-900/20 dark:text-rose-300">
+                    <h3 className="mb-1 font-semibold">Run failed</h3>
+                    <pre className="whitespace-pre-wrap break-words text-sm">{typeof run.error === 'string' ? run.error : JSON.stringify(run.error)}</pre>
+                </div>
+            )}
 
             {/* Stats Grid */}
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4 md:gap-6">
                 <StatsCard
                     icon={<Clock size={24} />}
                     label="Duration"
-                    value={run.duration ? `${run.duration.toFixed(2)}s` : '-'}
+                    value={typeof run.duration === 'number' ? `${run.duration.toFixed(2)}s` : '-'}
                     color="blue"
                 />
                 <StatsCard
                     icon={<Calendar size={24} />}
                     label="Started At"
-                    value={run.start_time ? formatDate(run.start_time, 'MMM d, HH:mm:ss') : '-'}
+                    value={formatDate(run.start_time, 'MMM d, HH:mm:ss')}
                     color="purple"
                 />
                 <StatsCard
                     icon={<CheckCircle size={24} />}
-                    label="Steps Completed"
-                    value={`${run.steps ? Object.values(run.steps).filter(s => s.success).length : 0} / ${run.steps ? Object.keys(run.steps).length : 0}`}
+                    label={jobScoped ? 'Steps' : 'Steps Completed'}
+                    value={jobScoped ? steps.length : `${steps.filter(s => ['cached', 'completed', 'success'].includes(stepStatus(s))).length} / ${steps.length}`}
                     color="emerald"
                 />
             </div>
 
             {/* Environment & Metadata Panel */}
             <RunMetaPanel run={run} />
-
-            {/* Main Content - Dynamic Split View */}
+            {run.is_remote && (
+                <Card className="p-4">
+                    <button className="flex items-center gap-2 font-semibold" aria-expanded={showJobLog}
+                        onClick={() => setShowJobLog(open => !open)}>
+                        <Terminal size={16} /> Job log
+                        <ChevronRight size={16} className={showJobLog ? 'rotate-90' : ''} />
+                    </button>
+                    {showJobLog && <div className="mt-3"><RunLogs project={project} runId={runId} isRunning={isPolling} /></div>}
+                </Card>
+            )}
 
             {/* Main Content - Dynamic Split View */}
             <div className={`grid gap-6 transition-all duration-300 ${stepPanelExpanded
@@ -358,8 +350,8 @@ export function RunDetails() {
                                     <p className="text-slate-600 dark:text-slate-300 font-medium">DAG visualization not available</p>
                                     <p className="text-sm text-slate-400 dark:text-slate-500 mt-1">The pipeline graph data may not have been recorded for this run</p>
                                 </div>
-                                <Button variant="outline" size="sm" onClick={handleRefresh} disabled={loading}>
-                                    <RefreshCw size={14} className={`mr-1.5 ${loading ? 'animate-spin' : ''}`} />
+                                <Button variant="outline" size="sm" onClick={handleRefresh} disabled={metadata.loading}>
+                                    <RefreshCw size={14} className={`mr-1.5 ${metadata.loading ? 'animate-spin' : ''}`} />
                                     Re-fetch Run Data
                                 </Button>
                             </Card>
@@ -391,17 +383,13 @@ export function RunDetails() {
                                     <h4 className="text-lg font-bold text-slate-900 dark:text-white">{selectedStep}</h4>
                                 </div>
                                 <div className="flex items-center gap-2 mt-2">
-                                    <Badge variant={selectedStepData.success ? 'success' : 'danger'} className="text-xs">
-                                        {selectedStepData.success ? 'Success' : 'Failed'}
-                                    </Badge>
-                                    {selectedStepData.cached && (
-                                        <Badge variant="secondary" className="text-xs bg-blue-50 dark:bg-blue-900/20 text-blue-700 dark:text-blue-300">
-                                            Cached
-                                        </Badge>
+                                    <ExecutionStatus status={stepStatus(selectedStepData)} size="sm" />
+                                    {selectedStepData.status_scope === 'job' && <span className="text-xs text-slate-500">Job status</span>}
+                                    {typeof selectedStepData.duration === 'number' && (
+                                        <span className="text-xs font-mono text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded">
+                                            {selectedStepData.duration.toFixed(2)}s
+                                        </span>
                                     )}
-                                    <span className="text-xs font-mono text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded">
-                                        {selectedStepData.duration?.toFixed(2)}s
-                                    </span>
                                 </div>
                             </div>
 
@@ -447,7 +435,7 @@ export function RunDetails() {
                             {/* Tab Content */}
                             <div className="mt-4 overflow-y-auto transition-all duration-300">
                                 {activeTab === 'overview' && (
-                                    <OverviewTab
+                                    <OverviewTab project={project}
                                         stepData={selectedStepData}
                                         metrics={selectedStepMetrics}
                                         runId={runId}
@@ -458,16 +446,14 @@ export function RunDetails() {
                                     <CodeTab sourceCode={selectedStepData.source_code} />
                                 )}
                                 {activeTab === 'artifacts' && (
-                                    <ArtifactsTab
-                                        artifacts={selectedStepArtifacts}
-                                        onArtifactClick={setSelectedArtifact}
-                                    />
+                                    artifactRequest.data ? <ArtifactsTab artifacts={selectedStepArtifacts} onArtifactClick={setSelectedArtifact} />
+                                        : <p role="status" className="text-sm text-slate-500">{artifactRequest.error ? 'Artifacts are unavailable.' : 'Loading artifacts…'}</p>
                                 )}
                                 {activeTab === 'logs' && (
-                                    <LogsViewer
+                                    <RunLogs project={project}
                                         runId={runId}
                                         stepName={selectedStep}
-                                        isRunning={run.status === 'running'}
+                                        isRunning={isPolling}
                                         maxHeight={stepPanelExpanded ? 'max-h-[500px]' : 'max-h-96'}
                                     />
                                 )}
@@ -484,16 +470,24 @@ export function RunDetails() {
             </div>
 
             {/* Training Metrics Section - Only shown if there's training data */}
-            <TrainingMetricsSectionWrapper
-                runId={runId}
-                isRunning={run.status === 'running'}
-            />
+            <TrainingMetricsSectionWrapper runId={runId} isRunning={isPolling} request={historyRequest} />
 
             {/* Artifact Detail Modal */}
-            <ArtifactModal
-                artifact={selectedArtifact}
-                onClose={() => setSelectedArtifact(null)}
-            />
+            <Suspense fallback={<p role="status" className="text-sm text-slate-500">Loading artifact…</p>}>
+                <ArtifactModal artifact={selectedArtifact} onClose={() => setSelectedArtifact(null)} />
+            </Suspense>
+        </div>
+    );
+}
+
+function SectionIssue({ request, label }) {
+    if (!request.error) return null;
+    return (
+        <div className="flex items-center gap-3 text-sm text-amber-700 dark:text-amber-400">
+            <span role="status">{request.error}</span>
+            <button type="button" className="underline disabled:opacity-50" onClick={request.refresh} disabled={request.loading}>
+                Retry {label}
+            </button>
         </div>
     );
 }
@@ -538,7 +532,7 @@ function TabButton({ active, onClick, children, ...props }) {
     );
 }
 
-function OverviewTab({ stepData, metrics, runId, stepName }) {
+function OverviewTab({ stepData, metrics, runId, stepName, project }) {
     const formatDuration = (seconds) => {
         if (!seconds) return 'N/A';
         if (seconds < 1) return `${(seconds * 1000).toFixed(0)}ms`;
@@ -564,30 +558,10 @@ function OverviewTab({ stepData, metrics, runId, stepName }) {
                 <div className="p-4 bg-gradient-to-br from-slate-50 to-white dark:from-slate-800 dark:to-slate-900 rounded-xl border border-slate-200 dark:border-slate-700">
                     <div className="flex items-center gap-2 mb-2">
                         <Activity size={14} className="text-slate-400" />
-                        <span className="text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">Status</span>
+                        <span className="text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{stepData.status_scope === 'job' ? 'Job status' : 'Status'}</span>
                     </div>
                     <div className="flex items-center gap-2">
-                        {stepData.status === 'dead' ? (
-                            <>
-                                <AlertCircle size={20} className="text-rose-500" />
-                                <span className="text-lg font-bold text-rose-700 dark:text-rose-400">Dead</span>
-                            </>
-                        ) : stepData.success ? (
-                            <>
-                                <CheckCircle size={20} className="text-emerald-500" />
-                                <span className="text-lg font-bold text-emerald-700">Success</span>
-                            </>
-                        ) : stepData.error ? (
-                            <>
-                                <XCircle size={20} className="text-rose-500" />
-                                <span className="text-lg font-bold text-rose-700">Failed</span>
-                            </>
-                        ) : (
-                            <>
-                                <Clock size={20} className="text-amber-500" />
-                                <span className="text-lg font-bold text-amber-700 dark:text-amber-500">Pending</span>
-                            </>
-                        )}
+                        <ExecutionStatus status={stepStatus(stepData)} />
                     </div>
                 </div>
             </div>
@@ -619,7 +593,7 @@ function OverviewTab({ stepData, metrics, runId, stepName }) {
                     <Terminal size={16} />
                     Logs Preview
                 </h5>
-                <LogsViewer
+                <RunLogs project={project}
                     runId={runId}
                     stepName={stepName}
                     isRunning={stepData.status === 'running'}
@@ -818,7 +792,7 @@ function ArtifactsTab({ artifacts, onArtifactClick }) {
                                     className="p-2 rounded-lg hover:bg-white transition-colors text-slate-400 hover:text-primary-600 disabled:opacity-40"
                                     onClick={(e) => {
                                         e.stopPropagation();
-                                        downloadArtifactById(art.artifact_id);
+                                        downloadArtifactById(art.artifact_id, art.project);
                                     }}
                                     disabled={!art.artifact_id}
                                 >
@@ -969,7 +943,7 @@ function ArtifactModal({ artifact, onClose }) {
                             </div>
                             <div className="flex items-center gap-2">
                                 <button
-                                    onClick={() => downloadArtifactById(artifact.artifact_id)}
+                                    onClick={() => downloadArtifactById(artifact.artifact_id, artifact.project)}
                                     className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r ${typeStyle.gradient} text-white text-sm font-semibold hover:shadow-lg transition-all disabled:opacity-50`}
                                     disabled={!artifact.artifact_id}
                                 >
@@ -1167,7 +1141,7 @@ function ArtifactModal({ artifact, onClose }) {
                             <Button variant="ghost" onClick={onClose}>Close</Button>
                             <Button
                                 variant="primary"
-                                onClick={() => downloadArtifactById(artifact.artifact_id)}
+                                onClick={() => downloadArtifactById(artifact.artifact_id, artifact.project)}
                                 disabled={!artifact.artifact_id}
                             >
                                 <Download size={14} className="mr-1.5" />
@@ -1279,200 +1253,19 @@ function MetadataRow({ label, value, mono = false }) {
     );
 }
 
-function LogsViewer({ runId, stepName, isRunning, maxHeight = "max-h-96", minimal = false }) {
-    const [logs, setLogs] = useState('');
-    const [loading, setLoading] = useState(true);
-    const [useWebSocket, setUseWebSocket] = useState(true);
-    const wsRef = React.useRef(null);
-    const logsEndRef = React.useRef(null);
-
-    // Auto-scroll to bottom when new logs arrive (only if not viewing history?)
-    // Actually always auto-scroll for now unless user scrolled up (advanced)
-    useEffect(() => {
-        if (logsEndRef.current) {
-            logsEndRef.current.scrollIntoView({ behavior: 'smooth' });
-        }
-    }, [logs]);
-
-    // ... (rest of logic same) ...
-
-    // Reset logs when step changes
-    useEffect(() => {
-        setLogs('');
-        setLoading(true);
-
-        // Close existing WebSocket
-        if (wsRef.current) {
-            wsRef.current.close();
-            wsRef.current = null;
-        }
-    }, [stepName]);
-
-    // Fetch initial logs and set up WebSocket
-    useEffect(() => {
-        let isMounted = true;
-
-        // Fetch initial logs
-        const fetchInitialLogs = async () => {
-            try {
-                const res = await fetchApi(`/api/runs/${runId}/steps/${stepName}/logs`);
-                const data = await res.json();
-                if (isMounted && data.logs) {
-                    setLogs(data.logs);
-                }
-            } catch (error) {
-                console.error('Failed to fetch logs:', error);
-            } finally {
-                if (isMounted) setLoading(false);
-            }
-        };
-
-        fetchInitialLogs();
-
-        // Set up WebSocket for live updates if running
-        if (isRunning && useWebSocket) {
-            // Resolving the URL is async, so the socket may arrive after this
-            // effect is torn down; `isMounted` guards against connecting (and
-            // then leaking) a socket for a step the user has navigated away from.
-            const endpoint =
-                `/ws/runs/${encodeURIComponent(runId)}` +
-                `/steps/${encodeURIComponent(stepName)}/logs`;
-
-            getWebSocketUrl(endpoint)
-                .then((wsUrl) => {
-                    if (!isMounted) return;
-
-                    const ws = new WebSocket(wsUrl);
-
-                    ws.onopen = () => {
-                        console.log('WebSocket connected for logs');
-                    };
-
-                    ws.onmessage = (event) => {
-                        try {
-                            const data = JSON.parse(event.data);
-                            if (data.type === 'log' && isMounted) {
-                                setLogs(prev => prev + data.content + '\n');
-                            }
-                        } catch (e) {
-                            // Plain text message
-                            if (isMounted && event.data !== 'pong') {
-                                setLogs(prev => prev + event.data + '\n');
-                            }
-                        }
-                    };
-
-                    ws.onerror = () => {
-                        console.log('WebSocket error, falling back to polling');
-                        if (isMounted) setUseWebSocket(false);
-                    };
-
-                    ws.onclose = () => {
-                        console.log('WebSocket closed');
-                    };
-
-                    wsRef.current = ws;
-                    if (!isMounted) ws.close();
-                })
-                .catch((error) => {
-                    console.error('Failed to create WebSocket:', error);
-                    if (isMounted) setUseWebSocket(false);
-                });
-        }
-
-        // Fallback to polling if WebSocket not available
-        let interval;
-        if (isRunning && !useWebSocket) {
-            let currentOffset = 0;
-            interval = setInterval(async () => {
-                try {
-                    const res = await fetchApi(`/api/runs/${runId}/steps/${stepName}/logs?offset=${currentOffset}`);
-                    const data = await res.json();
-                    if (isMounted && data.logs) {
-                        setLogs(prev => prev + data.logs);
-                        currentOffset = data.offset;
-                    }
-                } catch (error) {
-                    console.error('Failed to fetch logs:', error);
-                }
-            }, 2000);
-        }
-
-        return () => {
-            isMounted = false;
-            if (wsRef.current) {
-                wsRef.current.close();
-                wsRef.current = null;
-            }
-            if (interval) clearInterval(interval);
-        };
-    }, [runId, stepName, isRunning, useWebSocket]);
-
-    if (loading && !logs) {
-        return (
-            <div className="flex items-center justify-center h-40">
-                <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary-600"></div>
-            </div>
-        );
-    }
-
-    return (
-        <div className={`bg-slate-900 rounded-lg p-4 font-mono text-sm overflow-x-auto ${maxHeight} overflow-y-auto`}>
-            {logs ? (
-                <>
-                    <pre className="text-green-400 whitespace-pre-wrap break-words">{minimal ? logs.split('\n').slice(-10).join('\n') : logs}</pre>
-                    <div ref={logsEndRef} />
-                </>
-            ) : (
-                <div className="text-slate-500 italic">No logs available for this step.</div>
-            )}
-            {!minimal && isRunning && (
-                <div className="mt-2 text-amber-500 flex items-center gap-2 animate-pulse">
-                    <Activity size={14} />
-                    {useWebSocket ? 'Live streaming...' : 'Polling for logs...'}
-                </div>
-            )}
-        </div>
-    );
-}
-
 /**
  * Training Metrics Section Wrapper
  * Only renders the training metrics section if there's actual training data.
  * This prevents showing an empty section for non-training pipelines.
  */
-function TrainingMetricsSectionWrapper({ runId, isRunning }) {
-    const [hasData, setHasData] = useState(false);
+function TrainingMetricsSectionWrapper({ runId, isRunning, request }) {
     const [isExpanded, setIsExpanded] = useState(true);
-    const [loading, setLoading] = useState(true);
-
-    // Check if training data exists
-    useEffect(() => {
-        const checkTrainingData = async () => {
-            try {
-                const res = await fetchApi(`/api/runs/${runId}/training-history`);
-                if (res.ok) {
-                    const data = await res.json();
-                    setHasData(data.has_history && data.training_history?.epochs?.length > 0);
-                }
-            } catch (err) {
-                console.error('Error checking training history:', err);
-            } finally {
-                setLoading(false);
-            }
-        };
-
-        if (runId) {
-            checkTrainingData();
-        }
-    }, [runId]);
-
-    // Don't render anything if no training data
-    if (loading) return null;
-    if (!hasData) return null;
+    const history = request.data?.has_history ? request.data.training_history : null;
+    if (!history?.epochs?.length) return <SectionIssue request={request} label="training history" />;
 
     return (
         <div className="mt-8">
+            <SectionIssue request={request} label="training history" />
             <Card className="overflow-hidden">
                 <div
                     className="p-6 cursor-pointer flex items-center justify-between bg-gradient-to-r from-slate-50 to-white dark:from-slate-800 dark:to-slate-900 border-b border-slate-100 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
@@ -1506,11 +1299,10 @@ function TrainingMetricsSectionWrapper({ runId, isRunning }) {
                             className="overflow-hidden"
                         >
                             <div className="p-6">
-                                <TrainingMetricsPanel
-                                    runId={runId}
-                                    isRunning={isRunning}
-                                    autoRefresh={true}
-                                />
+                                <Suspense fallback={<p role="status" className="text-sm text-slate-500">Loading chart…</p>}>
+                                    <TrainingMetricsPanel runId={runId} isRunning={isRunning} trainingHistory={history}
+                                        lastUpdated={request.updatedAt} onRefresh={request.refresh} />
+                                </Suspense>
                             </div>
                         </motion.div>
                     )}

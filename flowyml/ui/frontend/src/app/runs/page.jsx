@@ -1,65 +1,81 @@
-import React, { useEffect, useState } from 'react';
-import { fetchApi, fetchJson } from '../../utils/api';
-import { useToast } from '../../contexts/ToastContext';
-import { Link, useSearchParams, useNavigate } from 'react-router-dom';
-import { PlayCircle, Clock, CheckCircle, XCircle, Activity, ArrowRight, Calendar, Filter, RefreshCw, Layout, GitCompare, CheckSquare, X } from 'lucide-react';
-import { Card } from '../../components/ui/Card';
+import React, { lazy, Suspense, useEffect, useState } from 'react';
+import { fetchApi } from '../../utils/api';
+import { comparisonPath, runKey } from '../../utils/runPath';
+import { useSearchParams, useNavigate } from 'react-router-dom';
+import { PlayCircle, RefreshCw, GitCompare, CheckSquare, X } from 'lucide-react';
 import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
-import { DataView } from '../../components/ui/DataView';
-import { StatusBadge } from '../../components/ui/ExecutionStatus';
+import { needsRunRefresh } from '../../utils/runStatus';
 import { useProject } from '../../contexts/ProjectContext';
 import { NavigationTree } from '../../components/NavigationTree';
-import { RunDetailsPanel } from '../../components/RunDetailsPanel';
+
+const RunDetailsPanel = lazy(() => import('../../components/RunDetailsPanel').then(module => ({ default: module.RunDetailsPanel })));
 
 export function Runs() {
-    const toast = useToast();
+    const [searchParams, setSearchParams] = useSearchParams();
+    const { selectedProject, selectProject } = useProject();
+    const linkedProject = searchParams.get('project');
+    const pipelineFilter = searchParams.get('pipeline');
+    const project = linkedProject || selectedProject;
+    const unassigned = !project && searchParams.get('unassigned') === 'true';
+    useEffect(() => {
+        if (!linkedProject) return;
+        selectProject(linkedProject);
+        const params = new URLSearchParams(searchParams);
+        params.delete('project');
+        setSearchParams(params, { replace: true });
+    }, [linkedProject, searchParams, selectProject, setSearchParams]);
+    return <RunsExplorer key={JSON.stringify([project, pipelineFilter, unassigned])}
+        project={project} pipelineFilter={pipelineFilter} unassigned={unassigned} />;
+}
+
+function RunsExplorer({ project, pipelineFilter, unassigned }) {
     const [runs, setRuns] = useState([]);
     const [loading, setLoading] = useState(true);
-    const [selectedRun, setSelectedRun] = useState(null);
-    const [searchParams] = useSearchParams();
-    const navigate = useNavigate();
-    const { selectedProject } = useProject();
-
-    // Selection & Comparison State
+    const [error, setError] = useState('');
+    const [refresh, setRefresh] = useState(0);
+    const [selectedId, setSelectedId] = useState(null);
     const [selectionMode, setSelectionMode] = useState('single');
     const [selectedRunIds, setSelectedRunIds] = useState([]);
-
-
-    // Filter states
-    const [statusFilter, setStatusFilter] = useState('all');
-    const pipelineFilter = searchParams.get('pipeline');
-
-    const fetchRuns = async () => {
-        setLoading(true);
-        try {
-            let url = '/api/runs/?limit=100';
-            if (selectedProject) {
-                url += `&project=${encodeURIComponent(selectedProject)}`;
-            }
-            if (pipelineFilter) {
-                url += `&pipeline=${encodeURIComponent(pipelineFilter)}`;
-            }
-
-            const data = await fetchJson(url);
-            setRuns(data.runs || []);
-        } catch (err) {
-            // Without this the page rendered its empty state, so a failing
-            // backend looked identical to a project with no runs.
-            console.error(err);
-            toast.error(`Could not load runs: ${err.message}`);
-        } finally {
-            setLoading(false);
-        }
-    };
+    const selectedRun = runs.find(run => runKey(run) === selectedId);
+    const navigate = useNavigate();
 
     useEffect(() => {
-        fetchRuns();
-    }, [selectedProject, pipelineFilter]);
+        const controller = new AbortController();
+        let timer;
+        const params = new URLSearchParams({ limit: '100' });
+        if (project) params.set('project', project);
+        if (unassigned) params.set('unassigned', 'true');
+        if (pipelineFilter) params.set('pipeline_name', pipelineFilter);
+        setLoading(true);
+        const loadRuns = async () => {
+            try {
+                const res = await fetchApi(`/api/runs/?${params}`, { signal: controller.signal });
+                if (!res.ok) throw new Error('Unable to refresh runs.');
+                const data = await res.json();
+                if (controller.signal.aborted) return;
+                if (data.error) throw new Error(data.error);
+                const updated = data.runs || [];
+                setRuns(updated);
+                const keys = new Set(updated.map(runKey));
+                setSelectedRunIds(previous => previous.filter(key => keys.has(key)));
+                setError('');
+                timer = setTimeout(loadRuns, updated.some(needsRunRefresh) ? 5000 : 30000);
+            } catch (err) {
+                if (controller.signal.aborted) return;
+                setError(err.message);
+                timer = setTimeout(loadRuns, 5000);
+            } finally {
+                if (!controller.signal.aborted) setLoading(false);
+            }
+        };
+        loadRuns();
+        return () => { controller.abort(); clearTimeout(timer); };
+    }, [project, pipelineFilter, unassigned, refresh]);
 
     const handleRunSelect = (run) => {
         if (selectionMode === 'single') {
-            setSelectedRun(run);
+            setSelectedId(runKey(run));
         }
     };
 
@@ -83,7 +99,8 @@ export function Runs() {
 
     const handleCompare = () => {
         if (selectedRunIds.length >= 2) {
-            navigate(`/compare?runs=${selectedRunIds.join(',')}`);
+            const selectedRuns = selectedRunIds.map(key => runs.find(run => runKey(run) === key)).filter(Boolean);
+            if (selectedRuns.length >= 2) navigate(comparisonPath(selectedRuns));
         }
     };
 
@@ -102,6 +119,7 @@ export function Runs() {
                         </p>
                     </div>
                     <div className="flex items-center gap-3">
+                        {error && <span role="status" className="text-sm text-amber-700">{error}</span>}
                         {selectionMode === 'multi' ? (
                             <>
                                 <span className="text-sm text-slate-500 mr-2">
@@ -128,7 +146,7 @@ export function Runs() {
                             </Button>
                         )}
 
-                        <Button variant="outline" size="sm" onClick={fetchRuns} disabled={loading}>
+                        <Button variant="outline" size="sm" onClick={() => setRefresh(n => n + 1)} disabled={loading}>
                             <RefreshCw size={16} className={`mr-2 ${loading ? 'animate-spin' : ''}`} />
                             Refresh
                         </Button>
@@ -153,9 +171,11 @@ export function Runs() {
                             <div className="flex-1 min-h-0">
                                 <NavigationTree
                                     mode="runs"
-                                    projectId={selectedProject}
+                                    projectId={project}
+                                    items={runs}
+                                    loading={loading && !runs.length}
                                     onSelect={handleRunSelect}
-                                    selectedId={selectedRun?.run_id}
+                                    selectedId={selectedId}
                                     selectionMode={selectionMode}
                                     selectedIds={selectedRunIds}
                                     onMultiSelect={handleMultiSelect}
@@ -166,10 +186,13 @@ export function Runs() {
                         {/* Right Content - Details Panel or Empty State */}
                         <div className="flex-1 min-w-0 bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden shadow-sm">
                             {selectedRun ? (
-                                <RunDetailsPanel
-                                    run={selectedRun}
-                                    onClose={() => setSelectedRun(null)}
-                                />
+                                <Suspense fallback={<p role="status" className="p-6 text-sm text-slate-500">Loading run details…</p>}>
+                                    <RunDetailsPanel run={selectedRun} key={selectedId} onClose={() => setSelectedId(null)}
+                                        onProjectUpdate={(run, newProject) => {
+                                            setSelectedId(!project || project === newProject ? runKey({ ...run, project: newProject }) : null);
+                                            setRefresh(value => value + 1);
+                                        }} />
+                                </Suspense>
                             ) : (
                                 <div className="h-full flex flex-col items-center justify-center text-center p-8 bg-slate-50/50 dark:bg-slate-900/50">
                                     <div className="w-20 h-20 bg-gradient-to-br from-blue-100 to-blue-200 dark:from-blue-900/30 dark:to-blue-800/30 rounded-full flex items-center justify-center mb-6">

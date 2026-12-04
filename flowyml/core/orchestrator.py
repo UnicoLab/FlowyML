@@ -1,11 +1,10 @@
 """Orchestrator Module - Manages the execution of pipelines."""
 
+import logging
 from typing import Any, TYPE_CHECKING
 
 from flowyml.stacks.components import Orchestrator, ComponentType, ResourceConfig, DockerConfig
 
-# Import existing materializer system
-from flowyml.storage.materializers.base import get_materializer  # noqa
 
 # Import lifecycle hooks
 from flowyml.core.hooks import get_global_hooks
@@ -15,6 +14,8 @@ from flowyml.core.observability import get_metrics_collector
 
 # Import retry policy
 from flowyml.core.retry_policy import with_retry
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from flowyml.core.pipeline import Pipeline, PipelineResult
@@ -59,30 +60,80 @@ class LocalOrchestrator(Orchestrator):
         **kwargs,
     ) -> Any:
         """Run the pipeline locally in the current process."""
+        from flowyml.core.executor import local_stop_scope
         from flowyml.core.pipeline import PipelineResult
-        from flowyml.core.step_grouping import get_execution_units, StepGroup
-        from flowyml.core.executor import ExecutionResult
-        import inspect
 
-        # Initialize result
         result = PipelineResult(run_id, pipeline.name)
         result.attach_configs(resources, docker_config)
-
-        # Save run as "running" immediately so artifacts can reference run_id
-        # This ensures FK constraints are satisfied when artifacts are created during step execution
-        if pipeline.metadata_store:
+        with local_stop_scope(
+            pipeline.metadata_store,
+            run_id,
+            result.start_time.isoformat(),
+            files=pipeline._file_record(result),
+        ) as request:
             try:
-                initial_metadata = {
-                    "run_id": run_id,
-                    "pipeline_name": pipeline.name,
-                    "status": "running",
-                    "start_time": result.start_time.isoformat() if result.start_time else None,
-                    "project": getattr(pipeline, "_project_name", None),
-                    "context": dict(pipeline.context) if pipeline.context else {},
-                }
-                pipeline.metadata_store.save_run(run_id, initial_metadata)
-            except Exception:
-                pass  # Silently continue if initial save fails
+                return self._run_local_pipeline(pipeline, run_id, result, inputs, request)
+            except KeyboardInterrupt:
+                for name, outcome in request.outcomes.items():
+                    if name not in result.step_results:
+                        result.add_step_result(outcome)
+                        if outcome.success and not outcome.skipped:
+                            self._process_step_output(pipeline, outcome, {}, result)
+                if result.state not in {"completed", "failed"}:
+                    result.finalize(False, stopped=True)
+                self._save_unsuccessful(pipeline, result)
+                raise
+
+    @staticmethod
+    def _save_unsuccessful(pipeline, result) -> "PipelineResult":
+        from flowyml.core.executor import ExecutionResult
+
+        if result.state == "stopped":
+            for step in pipeline._observable_steps():
+                if step.name not in result.step_results:
+                    result.add_step_result(ExecutionResult(step.name, success=False, skipped=True))
+        pipeline._save_run(result)
+        pipeline._save_pipeline_definition()
+        return result
+
+    def _run_local_pipeline(self, pipeline, run_id, result, inputs, request):
+        from copy import copy
+        from flowyml.core.step_grouping import get_execution_units, StepGroup
+        from flowyml.core.executor import ExecutionResult, stop_requested
+        from flowyml.storage.run_stores import remember_run_store
+        from flowyml.storage.sql import RunProjectConflictError
+        import inspect
+
+        result.state = "running"
+
+        def save_progress(names=(), *, initial=False):
+            if pipeline.metadata_store:
+                try:
+                    observed = copy(result)
+                    observed.step_results = {**result.step_results, **request.outcomes}
+                    metadata = pipeline._run_metadata(observed, names)
+                    previous = pipeline.metadata_store.load_run(run_id) or {}
+                    if initial and previous.get("start_time") != metadata["start_time"]:
+                        previous = {}
+                    if previous.get("status") == "stopping":
+                        metadata["status"] = "stopping"
+                    request.save({**previous, **metadata}, initial=initial)
+                except RunProjectConflictError:
+                    raise
+                except Exception as exc:
+                    logger.debug("Could not save run progress: %s", exc)
+
+        save_progress(initial=True)
+        remember_run_store(pipeline.metadata_store)
+        active_step = None
+
+        def mark_running(name):
+            nonlocal active_step
+            if name != active_step:
+                active_step = name
+                save_progress([name])
+
+        request.on_step_start = mark_running
 
         # Run pipeline start hooks
         hooks = get_global_hooks()
@@ -99,25 +150,48 @@ class LocalOrchestrator(Orchestrator):
                 "Pipeline has no executor configured. LocalOrchestrator requires a stack with an executor.",
             )
 
-        step_outputs = inputs or {}
+        step_outputs = dict(inputs or {})
 
         # Map step names to step objects for easier lookup
         pipeline.steps_dict = {step.name: step for step in pipeline.steps}
 
         # Get execution units (individual steps or groups)
         execution_units = get_execution_units(pipeline.dag, pipeline.steps)
+        # Retain the group executor for unfinished runs of consecutive group members.
+        # Restored members must publish their individual outputs before that executor starts.
+        from dataclasses import replace
+        from itertools import groupby
 
-        # Check if we're resuming from checkpoint
-        resume_from_checkpoint = getattr(pipeline, "_resume_from_checkpoint", False)
-        completed_steps_from_checkpoint = getattr(
-            pipeline,
-            "_completed_steps_from_checkpoint",
-            set(),
-        )
-        checkpoint = getattr(pipeline, "_checkpoint", None)
+        completed = getattr(pipeline, "_completed_steps_from_checkpoint", set())
+        forced = getattr(pipeline, "_force_steps_from_checkpoint", set())
+        ordered_units = []
+        for unit in execution_units:
+            if not isinstance(unit, StepGroup):
+                ordered_units.append(unit)
+            elif any(getattr(step, "_is_dynamic", False) for step in unit.steps):
+                ordered_units.extend(pipeline.steps_dict[name] for name in unit.execution_order)
+            elif not (completed or forced):
+                ordered_units.append(unit)
+            else:
+                for (restored, _), segment in groupby(
+                    unit.execution_order,
+                    key=lambda n: (n in completed, n in forced),
+                ):
+                    names = list(segment)
+                    steps = [pipeline.steps_dict[name] for name in names]
+                    if restored:
+                        ordered_units.extend(steps)
+                    else:
+                        ordered_units.append(replace(unit, steps=steps, execution_order=names))
 
         # Execute steps/groups in order
-        for unit in execution_units:
+        for unit in ordered_units:
+            if result.state != "running":
+                return self._save_unsuccessful(pipeline, result)
+            if stop_requested():
+                result.finalize(False, stopped=True)
+                return self._save_unsuccessful(pipeline, result)
+            mark_running(unit.execution_order[0] if isinstance(unit, StepGroup) else unit.name)
             # Check if unit is a group or individual step
             if isinstance(unit, StepGroup):
                 # Execute entire group
@@ -131,10 +205,10 @@ class LocalOrchestrator(Orchestrator):
                     step_group=unit,
                     inputs=step_outputs,
                     context=pipeline.context,  # Pass full context object
-                    cache_store=pipeline.cache_store,
+                    cache_store=None if forced.intersection(unit.execution_order) else pipeline.cache_store,
                     artifact_store=pipeline.stack.artifact_store if pipeline.stack else None,
                     run_id=run_id,
-                    project_name=pipeline.name,
+                    project_name=getattr(pipeline, "project_name", None) or pipeline.name,
                 )
 
                 # Process each step result
@@ -148,7 +222,7 @@ class LocalOrchestrator(Orchestrator):
                     if hasattr(pipeline, "_display") and pipeline._display:
                         pipeline._display.update_step_status(
                             step_name=step_result.step_name,
-                            status="success" if step_result.success else "failed",
+                            status=step_result.status,
                             duration=step_result.duration_seconds,
                             cached=step_result.cached,
                             error=step_result.error,
@@ -157,141 +231,34 @@ class LocalOrchestrator(Orchestrator):
                     result.add_step_result(step_result)
 
                     # Handle failure
-                    if not step_result.success and not step_result.skipped:
-                        result.finalize(success=False)
-                        pipeline._save_run(result)
-                        return result
+                    if result.state == "running" and (
+                        step_result.stopped or (not step_result.success and not step_result.skipped)
+                    ):
+                        result.finalize(False, stopped=step_result.stopped)
 
-                    # Store outputs for next steps/groups
-                    if step_result.output is not None:
-                        self._process_step_output(pipeline, step_result, step_outputs, result)
-
-                        # Save checkpoint after successful step
-                        checkpoint = getattr(pipeline, "_checkpoint", None)
-                        if checkpoint and step_result.success:
-                            try:
-                                # Save step outputs to checkpoint
-                                checkpoint.save_step_state(
-                                    step_name=step_result.step_name,
-                                    outputs=step_outputs,
-                                    metadata={
-                                        "duration": step_result.duration_seconds,
-                                        "cached": step_result.cached,
-                                    },
-                                )
-                            except Exception as e:
-                                # Don't fail pipeline if checkpoint save fails
-                                import warnings
-
-                                warnings.warn(
-                                    f"Failed to save checkpoint for step {step_result.step_name}: {e}",
-                                    stacklevel=2,
-                                )
+                    self._record_step_output(pipeline, step_result, step_outputs, result, step_obj)
 
                     # Check for control flows that need to be evaluated after this step
-                    self._evaluate_control_flows(
-                        pipeline,
-                        step_result,
-                        step_outputs,
-                        result,
-                        run_id,
-                    )
+                    if result.state == "running":
+                        self._evaluate_control_flows(pipeline, step_result, step_outputs, result, run_id)
+                if result.state != "running":
+                    return self._save_unsuccessful(pipeline, result)
 
             else:
                 # Execute single ungrouped step
                 step = unit
 
-                # Skip step if already completed in checkpoint
-                if resume_from_checkpoint and step.name in completed_steps_from_checkpoint:
-                    if hasattr(pipeline, "_display") and pipeline._display:
-                        pipeline._display.update_step_status(
-                            step_name=step.name,
-                            status="success",
-                            cached=True,
-                        )
-
-                    # Load step outputs from checkpoint
-                    try:
-                        if checkpoint:
-                            step_outputs_from_checkpoint = checkpoint.load_step_state(step.name)
-
-                            # Process checkpoint outputs
-                            if isinstance(step_outputs_from_checkpoint, dict):
-                                for (
-                                    output_name,
-                                    output_value,
-                                ) in step_outputs_from_checkpoint.items():
-                                    step_outputs[output_name] = output_value
-                                    result.outputs[output_name] = output_value
-
-                            # Create a mock ExecutionResult for checkpointed step
-                            step_result = ExecutionResult(
-                                step_name=step.name,
-                                success=True,
-                                output=step_outputs_from_checkpoint,
-                                duration_seconds=0.0,
-                                cached=True,
-                            )
-                            result.add_step_result(step_result)
-
-                            # Continue to next step
-                            continue
-                    except Exception as e:
-                        # If checkpoint load fails, execute the step normally
-                        import warnings
-
-                        warnings.warn(
-                            f"Failed to load checkpoint for step {step.name}: {e}. Executing step normally.",
-                            stacklevel=2,
-                        )
+                if self._restore_step(pipeline, step, step_outputs, result):
+                    self._evaluate_control_flows(pipeline, result.step_results[step.name], step_outputs, result, run_id)
+                    if result.state != "running":
+                        return self._save_unsuccessful(pipeline, result)
+                    continue
 
                 # Prepare step inputs
                 step_inputs = {}
 
-                # --- Dynamic step detection ---
-                # If the step is a DynamicStep, execute it and expand its sub-pipeline
-                try:
-                    from flowyml.core.dynamic import DynamicStep
-
-                    if isinstance(step, DynamicStep):
-                        # DynamicStep.execute returns a DynamicWorkflowResult
-                        dynamic_result = step._execute_dynamic(step_outputs)
-                        if dynamic_result.expanded and dynamic_result.sub_pipeline:
-                            # Execute the dynamically generated sub-pipeline
-                            sub_result = dynamic_result.sub_pipeline.run()
-                            # Merge sub-pipeline outputs into main pipeline
-                            if sub_result.outputs:
-                                step_outputs.update(sub_result.outputs)
-                                result.outputs.update(sub_result.outputs)
-                            step_result = ExecutionResult(
-                                step_name=step.name,
-                                success=sub_result.success,
-                                output=sub_result.outputs,
-                                duration_seconds=sub_result.duration_seconds,
-                            )
-                        else:
-                            step_result = ExecutionResult(
-                                step_name=step.name,
-                                success=True,
-                                output=dynamic_result.results,
-                                duration_seconds=0.0,
-                            )
-                        result.add_step_result(step_result)
-                        if hasattr(pipeline, "_display") and pipeline._display:
-                            pipeline._display.update_step_status(
-                                step_name=step.name,
-                                status="success" if step_result.success else "failed",
-                                duration=step_result.duration_seconds,
-                            )
-                        if not step_result.success:
-                            result.finalize(success=False)
-                            pipeline._save_run(result)
-                            return result
-                        if step_result.output is not None:
-                            self._process_step_output(pipeline, step_result, step_outputs, result)
-                        continue
-                except ImportError:
-                    pass  # dynamic module not available
+                if getattr(step, "_is_dynamic", False):
+                    step = self._dynamic_execution_step(step, step_outputs, result)
 
                 # Get function signature to map inputs to parameters
                 sig = inspect.signature(step.func)
@@ -349,7 +316,7 @@ class LocalOrchestrator(Orchestrator):
                     return result
 
                 # Get all context parameters for this step (to allow conditions to access any of them)
-                context_params = pipeline.context.to_dict()
+                context_params = step.context_arguments(pipeline.context, include_all=True)
 
                 # Update display - step starting
                 if hasattr(pipeline, "_display") and pipeline._display:
@@ -363,10 +330,10 @@ class LocalOrchestrator(Orchestrator):
                     step,
                     step_inputs,
                     context_params,
-                    pipeline.cache_store,
+                    None if step.name in forced else pipeline.cache_store,
                     artifact_store=pipeline.stack.artifact_store if pipeline.stack else None,
                     run_id=run_id,
-                    project_name=pipeline.name,
+                    project_name=getattr(pipeline, "project_name", None) or pipeline.name,
                     all_outputs=step_outputs,
                 )
 
@@ -377,7 +344,7 @@ class LocalOrchestrator(Orchestrator):
                 if hasattr(pipeline, "_display") and pipeline._display:
                     pipeline._display.update_step_status(
                         step_name=step.name,
-                        status="success" if step_result.success else "failed",
+                        status=step_result.status,
                         duration=step_result.duration_seconds,
                         cached=step_result.cached,
                         error=step_result.error,
@@ -387,41 +354,19 @@ class LocalOrchestrator(Orchestrator):
 
                 # Handle failure
                 if not step_result.success:
-                    result.finalize(success=False)
-                    pipeline._save_run(result)
-                    pipeline._save_pipeline_definition()
-                    return result
+                    result.finalize(False, stopped=step_result.stopped)
+                    return self._save_unsuccessful(pipeline, result)
 
-                # Store outputs for next steps/groups
-                if step_result.output is not None:
-                    self._process_step_output(pipeline, step_result, step_outputs, result)
-
-                    # Save checkpoint after successful step
-                    checkpoint = getattr(pipeline, "_checkpoint", None)
-                    if checkpoint and step_result.success:
-                        try:
-                            # Save step outputs to checkpoint
-                            checkpoint.save_step_state(
-                                step_name=step.name,
-                                outputs=step_outputs,
-                                metadata={
-                                    "duration": step_result.duration_seconds,
-                                    "cached": step_result.cached,
-                                },
-                            )
-                        except Exception as e:
-                            # Don't fail pipeline if checkpoint save fails
-                            import warnings
-
-                            warnings.warn(
-                                f"Failed to save checkpoint for step {step.name}: {e}",
-                                stacklevel=2,
-                            )
+                self._record_step_output(pipeline, step_result, step_outputs, result, step)
 
                 # Check for control flows that need to be evaluated after this step
                 self._evaluate_control_flows(pipeline, step_result, step_outputs, result, run_id)
+                if result.state != "running":
+                    return self._save_unsuccessful(pipeline, result)
 
         # Success! Finalize and return
+        if result.state != "running":
+            return self._save_unsuccessful(pipeline, result)
         result.finalize(success=True)
 
         # Save final checkpoint if checkpointing is enabled
@@ -452,6 +397,36 @@ class LocalOrchestrator(Orchestrator):
         pipeline._save_pipeline_definition()
         return result
 
+    @staticmethod
+    def _dynamic_execution_step(step, step_outputs, result) -> "Step":
+        from copy import copy
+        from functools import wraps
+
+        # Use the builder's signature for the ordinary input/context binder, and
+        # execute through the same retry, condition and logging path as other steps.
+        executable = copy(getattr(step, "step", step))
+
+        @wraps(step._dynamic_func)
+        def expand(*args, **kwargs):
+            workflow = step.func(*args, **kwargs)
+            if not workflow.expanded:
+                return workflow.results
+            child = workflow.results
+            if not child.success:
+                if child.state == "stopped":
+                    from flowyml.core.executor import StopExecution
+
+                    raise StopExecution
+                error = next((s.error for s in child.step_results.values() if s.error), None)
+                raise RuntimeError(error or f"Dynamic pipeline {child.pipeline_name} failed")
+            step_outputs.update(child.outputs)
+            result.outputs.update(child.outputs)
+            return child.outputs
+
+        executable.func = expand
+        executable.cache = False
+        return executable
+
     def _evaluate_control_flows(
         self,
         pipeline: "Pipeline",
@@ -470,6 +445,7 @@ class LocalOrchestrator(Orchestrator):
             run_id: Run identifier
         """
         from flowyml.core.conditional import If
+        from flowyml.core.executor import StopExecution
 
         # Create a context object for condition evaluation
         class ExecutionContext:
@@ -694,9 +670,14 @@ class LocalOrchestrator(Orchestrator):
 
         # Evaluate each control flow
         for control_flow in pipeline.control_flows:
+            if result.state != "running":
+                return
             if isinstance(control_flow, If):
                 try:
                     selected_step = control_flow.evaluate(context)
+                except StopExecution:
+                    result.finalize(False, stopped=True)
+                    return
                 except Exception:
                     # Condition evaluation failed (e.g., referenced step not yet executed).
                     # SKIP this control flow — do NOT fall back to else_step.
@@ -732,6 +713,11 @@ class LocalOrchestrator(Orchestrator):
                             )
 
                     if step_obj.name not in result.step_results:
+                        from flowyml.core.executor import stop_requested
+
+                        if stop_requested():
+                            result.finalize(False, stopped=True)
+                            return
                         # Execute the selected step
                         # The check above prevents re-execution of the same step
                         # If step has inputs defined, copy them to the step object for proper input mapping
@@ -766,6 +752,10 @@ class LocalOrchestrator(Orchestrator):
             result: Pipeline result object
             run_id: Run identifier
         """
+        if self._restore_step(pipeline, step, step_outputs, result):
+            self._evaluate_control_flows(pipeline, result.step_results[step.name], step_outputs, result, run_id)
+            return
+
         # Prepare step inputs (similar to regular step execution)
         import inspect
 
@@ -799,7 +789,7 @@ class LocalOrchestrator(Orchestrator):
                 assigned_params.add(param.name)
 
         # Get context parameters
-        context_params = pipeline.context.inject_params(step.func)
+        context_params = step.context_arguments(pipeline.context)
 
         # Update display
         if hasattr(pipeline, "_display") and pipeline._display:
@@ -810,17 +800,17 @@ class LocalOrchestrator(Orchestrator):
             step,
             step_inputs,
             context_params,
-            pipeline.cache_store,
+            None if step.name in getattr(pipeline, "_force_steps_from_checkpoint", set()) else pipeline.cache_store,
             artifact_store=pipeline.stack.artifact_store if pipeline.stack else None,
             run_id=run_id,
-            project_name=pipeline.name,
+            project_name=getattr(pipeline, "project_name", None) or pipeline.name,
         )
 
         # Update display
         if hasattr(pipeline, "_display") and pipeline._display:
             pipeline._display.update_step_status(
                 step_name=step.name,
-                status="success" if step_result.success else "failed",
+                status=step_result.status,
                 duration=step_result.duration_seconds,
                 cached=step_result.cached,
                 error=step_result.error,
@@ -830,80 +820,117 @@ class LocalOrchestrator(Orchestrator):
 
         # Handle failure
         if not step_result.success:
-            result.finalize(success=False)
+            result.finalize(False, stopped=step_result.stopped)
             return
 
-        # Process outputs
-        if step_result.output is not None:
-            self._process_step_output(pipeline, step_result, step_outputs, result)
-
-            # Save checkpoint after successful conditional step
-            checkpoint = getattr(pipeline, "_checkpoint", None)
-            if checkpoint and step_result.success:
-                try:
-                    checkpoint.save_step_state(
-                        step_name=step.name,
-                        outputs=step_outputs,
-                        metadata={
-                            "duration": step_result.duration_seconds,
-                            "cached": step_result.cached,
-                        },
-                    )
-                except Exception as e:
-                    import warnings
-
-                    warnings.warn(
-                        f"Failed to save checkpoint for conditional step {step.name}: {e}",
-                        stacklevel=2,
-                    )
+        self._record_step_output(pipeline, step_result, step_outputs, result, step)
 
         # Check for control flows that need to be evaluated after conditional step
         self._evaluate_control_flows(pipeline, step_result, step_outputs, result, run_id)
 
-    def _process_step_output(self, pipeline, step_result, step_outputs, result):
-        """Helper to process step outputs and update state."""
-        from pathlib import Path
+    def _restore_step(self, pipeline, step, step_outputs, result):
+        from flowyml.core.executor import ExecutionResult
 
-        step_def = next((s for s in pipeline.steps if s.name == step_result.step_name), None)
-        if not step_def:
+        completed = getattr(pipeline, "_completed_steps_from_checkpoint", set())
+        if step.name not in completed:
+            return False
+        checkpoint = pipeline._checkpoint
+        try:
+            output, metadata = checkpoint.read_step(step.name)
+            if metadata.get("result_format") != 2 and isinstance(output, dict):
+                # Older orchestrators saved every asset accumulated so far. Reconstruct
+                # only this step's declared outputs, excluding inputs and prior steps.
+                names = step.outputs or [step.name]
+                values = [output[name] for name in names]
+                output = values[0] if len(values) == 1 else tuple(values)
+        except Exception as exc:
+            import warnings
+
+            warnings.warn(f"Could not restore checkpoint for '{step.name}': {exc}. Re-executing.", stacklevel=2)
+            state = checkpoint.load()
+            previous = state.get("completed_steps", [])
+            if step.name not in previous:
+                # Another recovery already invalidated this step.
+                completed.intersection_update(previous)
+                pipeline._force_steps_from_checkpoint.update(state.get("rerun_steps", []))
+                pipeline._force_steps_from_checkpoint.add(step.name)
+                return False
+            index = previous.index(step.name)
+            keep = set(previous[:index])
+            forced = set(previous[index:]) - {"pipeline_complete"}
+            checkpoint.rewind(keep, forced)
+            completed.intersection_update(keep)
+            pipeline._force_steps_from_checkpoint.update(forced)
+            return False
+
+        skipped = metadata.get("skipped", False)
+        restored = ExecutionResult(
+            step_name=step.name,
+            success=True,
+            output=output,
+            cached=not skipped,
+            skipped=skipped,
+            duration_seconds=metadata.get("duration", 0),
+            artifact_uri=metadata.get("artifact_uri"),
+            artifact_uris=metadata.get("artifact_uris") or {},
+            retries=metadata.get("retries", 0),
+        )
+        if restored.artifact_uri and not restored.artifact_uris and len(step.outputs) <= 1:
+            name = step.outputs[0] if step.outputs else f"{step.name}_output"
+            restored.artifact_uris[name] = restored.artifact_uri
+        result.add_step_result(restored)
+        if not skipped:
+            if getattr(step, "_is_dynamic", False) and isinstance(output, dict):
+                step_outputs.update(output)
+                result.outputs.update(output)
+            self._process_step_output(pipeline, restored, step_outputs, result, step)
+        if getattr(pipeline, "_display", None):
+            pipeline._display.update_step_status(
+                step_name=step.name,
+                status="skipped" if skipped else "success",
+                cached=not skipped,
+            )
+        return True
+
+    def _record_step_output(self, pipeline, step_result, step_outputs, result, step):
+        if not step_result.success or result.state != "running":
+            # A group marks unstarted members as skipped after a failure or stop.
+            return
+        if not step_result.skipped:
+            self._process_step_output(pipeline, step_result, step_outputs, result, step)
+        checkpoint = getattr(pipeline, "_checkpoint", None)
+        if checkpoint:
+            try:
+                checkpoint.save_step_state(
+                    step_result.step_name,
+                    step_result.output,
+                    metadata={
+                        "result_format": 2,
+                        "duration": step_result.duration_seconds,
+                        "cached": step_result.cached,
+                        "skipped": step_result.skipped,
+                        "artifact_uri": step_result.artifact_uri,
+                        "artifact_uris": step_result.artifact_uris,
+                        "retries": step_result.retries,
+                    },
+                )
+                pipeline._completed_steps_from_checkpoint.add(step_result.step_name)
+                pipeline._force_steps_from_checkpoint.discard(step_result.step_name)
+            except Exception as exc:
+                import warnings
+
+                warnings.warn(f"Failed to save checkpoint for step {step_result.step_name}: {exc}", stacklevel=2)
+
+    def _process_step_output(self, pipeline, step_result, step_outputs, result, step_def=None):
+        """Helper to process step outputs and update state."""
+        from flowyml.core.step import named_outputs
+
+        step_def = step_def or next((s for s in pipeline.steps if s.name == step_result.step_name), None)
+        if not step_def or (step_result.output is None and not step_def.outputs):
             return
 
-        outputs_to_process = {}
-
-        # Normalize outputs
-        if len(step_def.outputs) == 1:
-            outputs_to_process[step_def.outputs[0]] = step_result.output
-        elif isinstance(step_result.output, (list, tuple)) and len(step_result.output) == len(
-            step_def.outputs,
-        ):
-            for out_name, val in zip(step_def.outputs, step_result.output, strict=False):
-                outputs_to_process[out_name] = val
-        elif isinstance(step_result.output, dict):
-            for name in step_def.outputs:
-                if name in step_result.output:
-                    outputs_to_process[name] = step_result.output[name]
-        else:
-            if step_def.outputs:
-                outputs_to_process[step_def.outputs[0]] = step_result.output
-            else:
-                # Fallback: use step name as output key
-                outputs_to_process[step_result.step_name] = step_result.output
-
-        # Save and update state
-        for name, value in outputs_to_process.items():
-            # Update in-memory outputs for immediate next steps (optimization)
-            step_outputs[name] = value
-            result.outputs[name] = value
-
-            # Materialize to artifact store using existing materializer system
-            if pipeline.stack and pipeline.stack.artifact_store:
-                try:
-                    materializer = get_materializer(value)
-                    if materializer:
-                        # Use artifact store's base path
-                        artifact_path = (
-                            Path(pipeline.stack.artifact_store.base_path) / result.run_id / step_result.step_name / name
-                        )
-                        materializer.save(value, artifact_path)
-                except Exception as e:
-                    print(f"Warning: Failed to materialize output '{name}': {e}")
+        values = named_outputs(step_def.outputs, step_result.output)
+        if not step_def.outputs and not isinstance(step_result.output, dict):
+            values[step_result.step_name] = step_result.output
+        step_outputs.update(values)
+        result.outputs.update(values)

@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { fetchApi } from '../../../../utils/api';
 import { DataView } from '../../../../components/ui/DataView';
 import { Link } from 'react-router-dom';
+import { runPath } from '../../../../utils/runPath';
 import { Clock, CheckCircle, XCircle, AlertCircle, Loader2 } from 'lucide-react';
 import { formatDate } from '../../../../utils/date';
 
@@ -26,7 +27,7 @@ export function ProjectRunsList({ projectId }) {
     useEffect(() => {
         const fetchRuns = async () => {
             try {
-                const response = await fetchApi(`/api/runs/?project=${projectId}`);
+                const response = await fetchApi(`/api/runs/?project=${encodeURIComponent(projectId)}`);
                 const data = await response.json();
                 // API returns {runs: [...]}
                 setRuns(Array.isArray(data?.runs) ? data.runs : []);
@@ -47,7 +48,7 @@ export function ProjectRunsList({ projectId }) {
             header: 'Run Name',
             key: 'name',
             render: (run) => (
-                <Link to={`/runs/${run.run_id}`} className="flex items-center gap-3 group">
+                <Link to={runPath(run.run_id, run.project)} className="flex items-center gap-3 group">
                     <div className="p-2 bg-slate-100 dark:bg-slate-700 rounded-lg group-hover:bg-slate-200 dark:group-hover:bg-slate-600 transition-colors">
                         <Clock className="w-4 h-4 text-slate-500" />
                     </div>
@@ -88,7 +89,7 @@ export function ProjectRunsList({ projectId }) {
             columns={columns}
             initialView="table"
             renderGrid={(run) => (
-                <Link to={`/runs/${run.run_id}`} className="block">
+                <Link to={runPath(run.run_id, run.project)} className="block">
                     <div className="group p-5 bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-500/50 hover:shadow-md transition-all duration-300">
                         <div className="flex items-start justify-between mb-3">
                             <div className="flex items-center gap-2">

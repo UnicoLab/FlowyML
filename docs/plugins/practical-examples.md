@@ -6,7 +6,7 @@ This guide provides **copy-paste ready examples** for common plugin use cases.
 
 ```python
 # install.sh
-pip install flowyml zenml
+pip install "flowyml[basic]" zenml
 zenml integration install kubernetes
 
 # pipeline.py
@@ -56,7 +56,7 @@ python pipeline.py
 
 ```python
 # setup.sh
-pip install flowyml zenml mlflow boto3
+pip install "flowyml[basic]" zenml mlflow boto3
 zenml integration install mlflow s3
 
 # production_pipeline.py

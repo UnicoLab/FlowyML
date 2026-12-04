@@ -651,7 +651,7 @@ load_component("my_package.components") # 4. Dynamic
 ```
 🌊 flowyml
 
-pip install flowyml
+pip install "flowyml[basic]"
 
 github.com/UnicoLab/FlowyML
 unicolab.github.io/FlowyML/latest/

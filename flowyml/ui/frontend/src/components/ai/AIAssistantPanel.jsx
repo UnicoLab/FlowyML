@@ -234,10 +234,10 @@ export function AIAssistantPanel() {
 
     // Initialize engine when panel opens
     useEffect(() => {
-        if (isOpen && isWebGPUSupported && !isModelLoading) {
+        if (isOpen && isWebGPUSupported) {
             initEngine();
         }
-    }, [isOpen, isWebGPUSupported, isModelLoading, initEngine]);
+    }, [isOpen, isWebGPUSupported, initEngine]);
 
     // Auto-scroll to bottom
     useEffect(() => {

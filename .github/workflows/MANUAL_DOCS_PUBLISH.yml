@@ -35,12 +35,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install poetry
-          poetry config virtualenvs.create false
-          poetry install --with docs --no-interaction
-
-      - name: Install mike
-        run: |
-          pip install mike
+          poetry install --only main,docs --no-interaction
 
       - name: Configure git for mike
         run: |
@@ -58,11 +53,11 @@ jobs:
           echo "Deploying documentation for version ${VERSION}"
 
           if [[ "${{ inputs.UPDATE_LATEST }}" == "true" ]]; then
-            mike deploy --push --update-aliases "$VERSION" latest
-            mike set-default --push latest
+            poetry run mike deploy --push --update-aliases "$VERSION" latest
+            poetry run mike set-default --push latest
             echo "✓ Deployed v${VERSION} as 'latest'"
           else
-            mike deploy --push "$VERSION"
+            poetry run mike deploy --push "$VERSION"
             echo "✓ Deployed v${VERSION} (latest alias NOT updated)"
           fi
         continue-on-error: true
@@ -76,12 +71,12 @@ jobs:
           git fetch origin gh-pages:gh-pages --force
 
           if [[ "${{ inputs.UPDATE_LATEST }}" == "true" ]]; then
-            mike deploy --push --update-aliases --force "$VERSION" latest
-            mike set-default --push latest
+            poetry run mike deploy --push --update-aliases --force "$VERSION" latest
+            poetry run mike set-default --push latest
           else
-            mike deploy --push --force "$VERSION"
+            poetry run mike deploy --push --force "$VERSION"
           fi
 
       - name: List deployed versions
         run: |
-          mike list || echo "Could not list versions"
+          poetry run mike list || echo "Could not list versions"

@@ -9,7 +9,7 @@ to your LangGraph/LangChain agents using FlowyML:
   4. instrument()          — Permanent graph wrapper
 
 Prerequisites:
-    pip install langgraph langchain-openai flowyml
+    pip install 'flowyml[langgraph]' langchain-openai
 
 Set your API key:
     export OPENAI_API_KEY=sk-...

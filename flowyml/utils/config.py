@@ -7,6 +7,18 @@ from typing import Any
 from dataclasses import dataclass, field
 
 
+_PATH_FIELDS = (
+    "flowyml_home",
+    "artifacts_dir",
+    "metadata_db",
+    "cache_dir",
+    "runs_dir",
+    "experiments_dir",
+    "projects_dir",
+    "checkpoint_dir",
+)
+
+
 @dataclass
 class FlowymlConfig:
     """Global flowyml configuration."""
@@ -30,6 +42,7 @@ class FlowymlConfig:
     enable_caching: bool = True
     enable_checkpointing: bool = True  # Enable checkpointing by default
     enable_logging: bool = True
+    pipeline_module: str | None = None
     log_level: str = "INFO"
     max_cache_size_mb: int = 10000  # 10GB default
     checkpoint_dir: Path = field(default_factory=lambda: Path(".flowyml/checkpoints"))
@@ -58,16 +71,7 @@ class FlowymlConfig:
 
     def __post_init__(self):
         """Ensure all paths are Path objects."""
-        for field_name in [
-            "flowyml_home",
-            "artifacts_dir",
-            "metadata_db",
-            "cache_dir",
-            "runs_dir",
-            "experiments_dir",
-            "projects_dir",
-            "checkpoint_dir",
-        ]:
+        for field_name in _PATH_FIELDS:
             value = getattr(self, field_name)
             if not isinstance(value, Path):
                 setattr(self, field_name, Path(value))
@@ -105,6 +109,7 @@ class FlowymlConfig:
             "enable_caching": self.enable_caching,
             "enable_checkpointing": self.enable_checkpointing,
             "enable_logging": self.enable_logging,
+            "pipeline_module": self.pipeline_module,
             "log_level": self.log_level,
             "max_cache_size_mb": self.max_cache_size_mb,
             "ui_host": self.ui_host,
@@ -259,9 +264,9 @@ def update_config(**kwargs: Any) -> None:
         **kwargs: Configuration values to update
     """
     config = get_config()
-    for key, value in kwargs.items():
-        if hasattr(config, key):
-            setattr(config, key, value)
+    values = {k: Path(v) if k in _PATH_FIELDS else v for k, v in kwargs.items() if hasattr(config, k)}
+    for key, value in values.items():
+        setattr(config, key, value)
 
 
 def load_project_config(project_dir: Path | None = None) -> dict[str, Any]:

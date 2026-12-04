@@ -1,5 +1,8 @@
 name: "Unit-tests"
 
+permissions:
+  contents: read
+
 on:
   push:
     branches:
@@ -8,6 +11,8 @@ on:
     paths:
       - "**.py"
       - "pyproject.toml"
+      - "light/**"
+      - "runtime/**"
       - "tests/**"
       - "flowyml/ui/frontend/**"
   pull_request:
@@ -21,6 +26,8 @@ on:
     paths:
       - "**.py"
       - "pyproject.toml"
+      - "light/**"
+      - "runtime/**"
       - "tests/**"
       - "flowyml/ui/frontend/**"
   workflow_dispatch:
@@ -44,40 +51,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  light:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.10', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" ./runtime ./light
+      - run: python -m pip install --no-index --find-links "$RUNNER_TEMP/wheels" flowyml-light
+      - run: python -B -m unittest discover -s light/tests -v
+      - run: python -m pip install --find-links "$RUNNER_TEMP/wheels" "flowyml-light[tui]"
+      - run: python -B -m unittest discover -s light/tests -p test_tui.py -v
+
   # Fast smoke test job for quick feedback
   smoke-test:
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request'
     steps:
       - uses: actions/checkout@v4
-      - name: Free Disk Space
-        run: |
-          sudo rm -rf /usr/share/dotnet
-          sudo rm -rf /opt/ghc
-          sudo rm -rf "/usr/local/share/boost"
-          sudo rm -rf "$AGENT_TOOLSDIRECTORY"
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install poetry
-          # Only the extras the tests actually exercise. An audit of every
-          # import in tests/ finds torch, tensorflow, keras and sklearn and
-          # nothing else; tensorflow and scikit-learn already come from the dev
-          # group, and keras ships with tensorflow, so `pytorch` is the only
-          # extra left. --all-extras additionally pulled gcp, aws, azure, kfp,
-          # sagemaker, mlflow, wandb and the genai stack - roughly 30 packages
-          # and a set of CUDA wheels that no test imports. The extras' own
-          # correctness is covered by tests/test_packaging_metadata.py and by
-          # the --all-extras install the release workflow still performs.
-          poetry install --no-interaction --with dev --extras pytorch
+      - name: Install the default SDK
+        run: python -m pip install ./runtime . pytest
       - name: Run smoke tests
-        run: |
-          # Run a quick subset of tests for fast feedback
-          poetry run pytest tests/test_core.py tests/test_steps.py tests/test_pipeline.py -v --maxfail=3 --tb=short --override-ini="addopts=" || poetry run pytest --co -q | head -20
+        run: python -m pytest tests/test_core.py tests/test_steps.py tests/test_pipeline.py -v --maxfail=3 --tb=short -o addopts=
         timeout-minutes: 3
 
   # Main test matrix

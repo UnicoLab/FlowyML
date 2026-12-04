@@ -8,6 +8,13 @@ from typing import Any, Union
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from flowyml_light._outputs import named_outputs as named_outputs
+from flowyml_light._planning import (
+    record_registration,
+    planning_active as planning_active,
+    planning_only as planning_only,
+)
+
 # Import resource types
 try:
     from flowyml.core.resources import ResourceRequirements, GPUConfig
@@ -54,6 +61,8 @@ class StepRegistry:
                     f"Step '{step.name}' is already registered. "
                     "Use a unique name or set register=False on one of them.",
                 )
+        else:
+            record_registration(self._steps, step.name, step)
         self._steps[step.name] = step
 
     def get_all(self, pipeline: str | None = None) -> list["Step"]:
@@ -209,6 +218,8 @@ class Step:
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """Execute the step function."""
+        if planning_active():
+            raise ValueError(f"Pipeline validation attempted to execute step '{self.name}'")
         # Check condition if present
         if self.condition:
             # We might need to inject context into condition too,
@@ -232,6 +243,10 @@ class Step:
         """Generate hash of inputs for caching."""
         input_str = json.dumps(inputs, sort_keys=True, default=str)
         return hashlib.sha256(input_str.encode()).hexdigest()[:16]
+
+    def context_arguments(self, context, *, include_all=False):
+        """Select the context a caller passes to the step and its condition."""
+        return context.to_dict() if include_all else context.inject_params(self.func)
 
     def get_cache_key(
         self,

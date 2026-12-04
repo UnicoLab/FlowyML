@@ -219,7 +219,7 @@ if __name__ == "__main__":
 
 ```bash
 # Basic
-pip install flowyml
+pip install "flowyml[basic]"
 
 # With GCP support
 pip install flowyml[gcp]

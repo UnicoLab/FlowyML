@@ -34,7 +34,7 @@
     "build": "vite build",
     "dev": "vite",
     "preview": "vite preview",
-    "test": "vitest run",
+    "test": "vitest run src && node --test tests/*.test.mjs",
     "test:watch": "vitest"
   },
   "type": "module",

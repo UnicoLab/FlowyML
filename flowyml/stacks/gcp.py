@@ -7,6 +7,7 @@ on Google Cloud Platform using Vertex AI, Cloud Storage, and Container Registry.
 from typing import Any
 
 import subprocess
+import logging
 from flowyml.stacks.base import Stack
 from flowyml.stacks.components import (
     ArtifactStore,
@@ -17,7 +18,10 @@ from flowyml.stacks.components import (
 from flowyml.core.remote_orchestrator import RemoteOrchestrator
 from flowyml.stacks.plugins import register_component
 from flowyml.core.submission_result import SubmissionResult
-from flowyml.core.execution_status import ExecutionStatus
+from flowyml.core.execution_status import ExecutionStatus, UNSUCCESSFUL_RUN_STATES
+
+
+logger = logging.getLogger("flowyml.orchestrator.vertex_ai")
 
 
 @register_component(name="vertex_ai")
@@ -107,10 +111,7 @@ class VertexAIOrchestrator(RemoteOrchestrator):
         Returns:
             The remote image URI to use in Vertex AI jobs.
         """
-        import logging
         from pathlib import Path
-
-        logger = logging.getLogger("flowyml.orchestrator.vertex_ai")
 
         # If image is already a full registry URI, assume pre-built
         if docker_config and docker_config.image and "/" in docker_config.image:
@@ -347,101 +348,30 @@ class VertexAIOrchestrator(RemoteOrchestrator):
         job.submit(**submit_kwargs)
         return job
 
-    def _wait_for_job(self, job: Any, poll_interval: int = 15) -> None:
-        """Block until a Vertex AI job reaches a terminal state, while streaming logs.
-
-        Args:
-            job: google.cloud.aiplatform.CustomJob object.
-            poll_interval: Seconds between status polls.
-
-        Raises:
-            RuntimeError: If the job fails or is cancelled.
-        """
-        import time
-        import sys
-
+    def _wait_for_job(self, job: Any, poll_interval: int = 5) -> None:
+        """Stream a submitted custom job through its final log read and check the outcome."""
+        job_id = job.resource_name
+        status = None
         try:
-            from google.cloud import logging as cloud_logging
+            for event in self.stream_logs(job_id, poll_interval):
+                if event["is_finished"]:
+                    status = event["status"]
+                else:
+                    print(f"  [remote] {event['message']}", flush=True)
+        except Exception as exc:
+            # Training access and Cloud Logging access are granted independently.
+            logger.warning("Could not follow Vertex logs for %s: %s. Checking job status.", job_id, exc)
 
-            logging_client = cloud_logging.Client(project=self.project_id)
-            has_logging = True
-        except Exception:
-            has_logging = False
-
-        job_id = job.resource_name.split("/")[-1]
-        last_timestamp = None
-
-        def fetch_logs():
-            nonlocal last_timestamp
-            if not has_logging:
-                return
-
-            try:
-                # Filter for this specific custom job
-                filter_str = f'resource.type="ml_job" AND resource.labels.job_id="{job_id}"'
-
-                # Fetch logs chronologically
-                entries = list(
-                    logging_client.list_entries(
-                        filter_=filter_str,
-                        order_by=cloud_logging.DESCENDING,
-                        max_results=100,
-                    ),
-                )
-
-                # Reverse to print in chronological order
-                entries.reverse()
-
-                for entry in entries:
-                    if last_timestamp and entry.timestamp <= last_timestamp:
-                        continue
-
-                    msg = entry.payload
-                    if isinstance(msg, dict) and "message" in msg:
-                        msg = msg["message"]
-
-                    # Clean up common Vertex formatting issues
-                    msg = str(msg).strip()
-                    if msg:
-                        # Print directly to stdout for real-time feel
-                        print(f"  [remote] {msg}")
-                        sys.stdout.flush()
-
-                    last_timestamp = entry.timestamp
-            except Exception:
-                pass
-
-        # Poll loop
-        while True:
-            job._sync_gca_resource()
-            fetch_logs()
-
-            state = job.state.name
-            if state in (
-                "JOB_STATE_SUCCEEDED",
-                "JOB_STATE_FAILED",
-                "JOB_STATE_CANCELLED",
-                "JOB_STATE_EXPIRED",
-            ):
-                break
-
-            # Sleep in smaller chunks to stream logs more responsively
-            for _ in range(poll_interval):
-                time.sleep(1)
-                fetch_logs()
-
-        # Final log fetch to catch tail
-        fetch_logs()
-
-        if job.state.name != "JOB_STATE_SUCCEEDED":
-            import contextlib
-
-            error_msg = ""
-            with contextlib.suppress(Exception):
-                error_msg = f": {job.error}" if job.error else ""
-            raise RuntimeError(
-                f"Vertex AI job '{job.display_name}' ended with state {job.state.name}{error_msg}",
-            )
+        if status is None:
+            SubmissionResult(
+                job_id,
+                poll_status=lambda: self.get_run_status(job_id),
+                poll_interval=poll_interval,
+            ).wait()
+        elif status in UNSUCCESSFUL_RUN_STATES:
+            error = self.get_run_details(job_id).get("error")
+            detail = f": {error}" if error else ""
+            raise RuntimeError(f"Vertex AI job {job_id} ended with status {status}{detail}")
 
     def run_pipeline(
         self,
@@ -479,10 +409,7 @@ class VertexAIOrchestrator(RemoteOrchestrator):
         """
         from google.cloud import aiplatform
         from flowyml.core.step_grouping import get_execution_units, StepGroup
-        import logging
         import os
-
-        logger = logging.getLogger("flowyml.orchestrator.vertex_ai")
 
         # Initialize Vertex AI
         aiplatform.init(
@@ -510,7 +437,7 @@ class VertexAIOrchestrator(RemoteOrchestrator):
         )
 
         # ── Resolve pipeline_module for step runner ─────────────────
-        pipeline_module = kwargs.get("pipeline_module", "")
+        pipeline_module = kwargs.get("pipeline_module") or getattr(pipeline, "_source_module", None)
         if not pipeline_module:
             import yaml
 
@@ -570,6 +497,7 @@ class VertexAIOrchestrator(RemoteOrchestrator):
             return SubmissionResult(
                 job_id=job_id,
                 wait_for_completion=wait_single,
+                poll_status=lambda: self.get_run_status(job_id),
                 metadata={
                     "platform": "vertex_ai",
                     "project": self.project_id,
@@ -765,15 +693,31 @@ class VertexAIOrchestrator(RemoteOrchestrator):
         return SubmissionResult(
             job_id=pipeline_job.resource_name,
             wait_for_completion=wait_pipeline,
+            poll_status=lambda: self.get_run_status(pipeline_job.resource_name),
             metadata={
                 "platform": "vertex_ai",
                 "project": self.project_id,
                 "region": self.region,
                 "mode": "kfp_pipeline",
+                "staging_bucket": artifact_bucket,
+                "vertex_nodes": {
+                    ("flowyml-step-group" if index == 1 else f"flowyml-step-group-{index}"): (
+                        unit.execution_order if isinstance(unit, StepGroup) else [unit.name]
+                    )
+                    for index, unit in enumerate(execution_units, start=1)
+                },
                 "job_name": job_display_name,
                 "dashboard_uri": dashboard_uri,
             },
         )
+
+    def _get_job(self, job_id: str):
+        from google.cloud import aiplatform
+        from flowyml.ui.backend.cloud_providers import GCPProvider
+
+        project, location, _ = GCPProvider._parse_job_id(job_id)
+        kind = aiplatform.PipelineJob if "/pipelineJobs/" in job_id else aiplatform.CustomJob
+        return kind.get(job_id, project=project or self.project_id, location=location or self.region)
 
     def get_run_status(self, job_id: str) -> "ExecutionStatus":
         """Get status of a Vertex AI job.
@@ -784,11 +728,9 @@ class VertexAIOrchestrator(RemoteOrchestrator):
         Returns:
             ExecutionStatus enum value.
         """
-        from google.cloud import aiplatform
-
         try:
-            job = aiplatform.CustomJob(job_id)
-            state = job.state.name
+            job = self._get_job(job_id)
+            state = job.state.name.replace("PIPELINE_STATE_", "JOB_STATE_")
 
             # Map Vertex AI states to ExecutionStatus
             status_map = {
@@ -805,8 +747,7 @@ class VertexAIOrchestrator(RemoteOrchestrator):
             }
             return status_map.get(state, ExecutionStatus.RUNNING)
         except Exception as e:
-            print(f"Error fetching job status: {e}")
-            return ExecutionStatus.FAILED
+            raise RuntimeError(f"Could not read Vertex job {job_id}: {e}") from e
 
     def get_run_details(self, job_id: str) -> dict:
         """Get full details of a Vertex AI job.
@@ -820,10 +761,11 @@ class VertexAIOrchestrator(RemoteOrchestrator):
         Returns:
             Dictionary with job details.
         """
-        from google.cloud import aiplatform
+        from flowyml.ui.backend.cloud_providers import GCPProvider
 
         try:
-            job = aiplatform.CustomJob(job_id)
+            job = self._get_job(job_id)
+            project, location, _ = GCPProvider._parse_job_id(job.resource_name)
             return {
                 "job_id": job.resource_name,
                 "display_name": job.display_name,
@@ -834,56 +776,17 @@ class VertexAIOrchestrator(RemoteOrchestrator):
                 "error": str(job.error) if job.error else None,
                 "labels": dict(job.labels) if job.labels else {},
                 "platform": "vertex_ai",
-                "project": self.project_id,
-                "region": self.region,
-                "console_url": (
-                    f"https://console.cloud.google.com/vertex-ai/training/"
-                    f"{job.resource_name.split('/')[-1]}?project={self.project_id}"
-                ),
+                "project": project or self.project_id,
+                "region": location or self.region,
+                "console_url": GCPProvider().get_dashboard_url(job.resource_name),
             }
         except Exception as e:
             return {"job_id": job_id, "error": str(e)}
 
     def get_run_logs(self, job_id: str, max_entries: int = 200) -> str:
-        """Get logs for a Vertex AI job from Cloud Logging.
-
-        Args:
-            job_id: The job resource name.
-            max_entries: Maximum number of log entries to fetch.
-
-        Returns:
-            String containing the logs.
-        """
-        try:
-            from google.cloud import logging as cloud_logging
-
-            client = cloud_logging.Client(project=self.project_id)
-            job_name = job_id.split("/")[-1]
-
-            # Vertex AI custom jobs log under ml_job resource type
-            filter_str = f'resource.type="ml_job" resource.labels.job_id="{job_name}"'
-
-            entries = list(
-                client.list_entries(
-                    filter_=filter_str,
-                    order_by=cloud_logging.DESCENDING,
-                    max_results=max_entries,
-                ),
-            )
-
-            logs = []
-            for entry in reversed(entries):
-                timestamp = entry.timestamp.strftime("%H:%M:%S") if entry.timestamp else ""
-                severity = getattr(entry, "severity", "INFO")
-                payload = entry.payload if entry.payload else str(entry)
-                logs.append(f"[{timestamp}] [{severity}] {payload}")
-
-            return "\n".join(logs) if logs else "No logs found yet."
-
-        except ImportError:
-            return "google-cloud-logging is required for log retrieval. Install with: pip install google-cloud-logging"
-        except Exception as e:
-            return f"Failed to fetch logs: {e}"
+        """Return the most recent worker messages for a Vertex pipeline or custom job."""
+        lines = super().get_run_logs(job_id).splitlines()
+        return "\n".join(lines[-max_entries:] if max_entries else lines)
 
     def stream_logs(self, job_id: str, poll_interval: float = 5.0):
         """Stream logs from a Vertex AI job in real-time.
@@ -900,64 +803,71 @@ class VertexAIOrchestrator(RemoteOrchestrator):
         """
         import time
 
+        if "/pipelineJobs/" in job_id:
+            yield from super().stream_logs(job_id, poll_interval)
+            return
+
+        from datetime import datetime, timedelta, timezone
+        from google.cloud import logging as cloud_logging
+        from flowyml.ui.backend.cloud_providers import CloudRunInfo, GCPProvider
+        from flowyml.ui.backend.cloud_sync import merge_cloud_status
+        from flowyml.ui.backend.log_events import LogPhase, log_phase, observe_log_status
+        from flowyml.ui.backend.provider_errors import FollowReadErrors
+        import json
+
+        project = job_id.split("/")[1] if job_id.startswith("projects/") else self.project_id
+        client = None
+        selector = f'resource.type="ml_job" AND resource.labels.job_id={json.dumps(job_id.rsplit("/", 1)[-1])}'
+        run = {"remote_job_id": job_id}
+        errors = FollowReadErrors(poll_interval is not None)
         seen_entries = set()
-        job_finished = False
-
-        while not job_finished:
-            # Check job status
-            status = self.get_run_status(job_id)
-            job_finished = status in (
-                ExecutionStatus.COMPLETED,
-                ExecutionStatus.FAILED,
-                ExecutionStatus.CANCELLED,
-            )
-
-            # Fetch recent logs
+        last_read = None
+        while True:
             try:
-                from google.cloud import logging as cloud_logging
-
-                client = cloud_logging.Client(project=self.project_id)
-                job_name = job_id.split("/")[-1]
-
-                filter_str = f'resource.type="ml_job" resource.labels.job_id="{job_name}"'
-
-                entries = list(
-                    client.list_entries(
-                        filter_=filter_str,
-                        order_by=cloud_logging.ASCENDING,
-                        max_results=500,
-                    ),
-                )
-
-                for entry in entries:
-                    entry_id = getattr(entry, "insert_id", id(entry))
-                    if entry_id not in seen_entries:
-                        seen_entries.add(entry_id)
+                status = self.get_run_status(job_id)
+            except Exception as exc:
+                errors.failed("status", exc)
+                time.sleep(poll_interval)
+                continue
+            errors.succeeded("status")
+            merge_cloud_status(run, CloudRunInfo(state=status.name, status=status.value), "vertex_ai")
+            observe_log_status(run)
+            phase = log_phase(run)
+            before = datetime.now(timezone.utc)
+            query = selector
+            if last_read is not None and phase != LogPhase.FINISHED:
+                overlap = last_read - timedelta(minutes=1)
+                query += f' AND receiveTimestamp >= "{overlap.isoformat()}"'
+            try:
+                if client is None:
+                    client = cloud_logging.Client(project=project)
+                for entry in client.list_entries(filter_=query, order_by=cloud_logging.ASCENDING, page_size=500):
+                    key = (entry.log_name, entry.timestamp, entry.insert_id or str(entry.payload))
+                    if key not in seen_entries:
+                        seen_entries.add(key)
                         yield {
                             "timestamp": entry.timestamp.isoformat() if entry.timestamp else None,
                             "severity": getattr(entry, "severity", "INFO"),
-                            "message": str(entry.payload) if entry.payload else str(entry),
+                            "message": GCPProvider.log_message(entry.payload),
                             "is_finished": False,
                         }
-
-            except Exception as e:
-                yield {
-                    "timestamp": None,
-                    "severity": "ERROR",
-                    "message": f"Log polling error: {e}",
-                    "is_finished": False,
-                }
-
-            if not job_finished:
-                time.sleep(poll_interval)
-
-        # Final status yield
-        yield {
-            "timestamp": None,
-            "severity": "INFO",
-            "message": f"Job completed with status: {status.name}",
-            "is_finished": True,
-        }
+                last_read = before
+            except Exception as exc:
+                errors.failed("logs", exc)
+            else:
+                errors.succeeded("logs")
+                if phase == LogPhase.FINISHED:
+                    yield {
+                        "timestamp": None,
+                        "severity": "INFO",
+                        "message": f"Job completed with status: {run['cloud_state']}",
+                        "status": run["status"],
+                        "is_finished": True,
+                    }
+                    return
+                if poll_interval is None:
+                    return
+            time.sleep(poll_interval)
 
     def stop_run(self, job_id: str, graceful: bool = True) -> None:
         """Cancel a Vertex AI job.
@@ -966,10 +876,8 @@ class VertexAIOrchestrator(RemoteOrchestrator):
             job_id: The job resource name.
             graceful: Whether to wait for graceful shutdown.
         """
-        from google.cloud import aiplatform
-
         try:
-            job = aiplatform.CustomJob(job_id)
+            job = self._get_job(job_id)
             job.cancel()
             print(f"Cancellation requested for job: {job_id}")
         except Exception as e:

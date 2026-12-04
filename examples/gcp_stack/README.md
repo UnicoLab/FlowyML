@@ -264,7 +264,7 @@ COPY requirements.txt /tmp/
 RUN pip install --no-cache-dir -r /tmp/requirements.txt
 
 # Install flowyml
-RUN pip install flowyml
+RUN pip install "flowyml[basic]"
 
 # Copy pipeline code
 COPY . /app

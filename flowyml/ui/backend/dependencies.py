@@ -1,76 +1,48 @@
 """Backend dependencies."""
 
 import os
+from pathlib import Path
+from threading import Lock
+from weakref import WeakKeyDictionary
 
-from loguru import logger
+from sqlalchemy.engine import make_url
+
 from flowyml.storage.sql import SQLMetadataStore
 from flowyml.utils.config import get_config
 
 _store = None
+_default_keys = WeakKeyDictionary()
+_store_lock = Lock()
 
 
 def get_store() -> SQLMetadataStore:
-    """Get the metadata store instance.
-
-    Uses FLOWYML_DATABASE_URL if set, otherwise defaults to local SQLite.
-    """
+    """Return the default store for the currently configured workspace."""
     global _store
-    if _store is None:
-        config = get_config()
-        db_url = os.environ.get("FLOWYML_DATABASE_URL")
-
-        # If no explicit URL, use the config's metadata_db path
-        if not db_url:
-            db_path = config.metadata_db
-            # Ensure it's a string path for SQLMetadataStore
-            _store = SQLMetadataStore(db_path=str(db_path))
-        else:
-            _store = SQLMetadataStore(db_url=db_url)
-
-    return _store
-
-
-def iter_metadata_stores() -> list[tuple[str | None, SQLMetadataStore]]:
-    """Yield ``(project_name, store)`` for the global store and every project store.
-
-    A run, asset or experiment can live either in the globally configured store
-    or in a project's own store, so any lookup by id has to consult both. Three
-    routers each kept their own copy of this loop and they drifted: the AI
-    context endpoint checked only the global store and answered 404 for runs
-    the run-detail page displayed perfectly well.
-
-    Project discovery failures are non-fatal: the global store is always usable
-    on its own.
-    """
-    from flowyml.core.project import ProjectManager
-
-    stores: list[tuple[str | None, SQLMetadataStore]] = [(None, get_store())]
-
-    try:
-        manager = ProjectManager()
-        for project_meta in manager.list_projects():
-            name = project_meta.get("name")
-            if not name:
-                continue
-            project = manager.get_project(name)
-            if project:
-                stores.append((name, project.metadata_store))
-    except Exception as exc:  # pragma: no cover - project layout is optional
-        logger.debug(f"Could not enumerate project metadata stores: {exc}")
-
-    return stores
+    configured = os.environ.get("FLOWYML_DATABASE_URL")
+    url = make_url(configured) if configured else None
+    if (
+        url
+        and url.get_backend_name() == "sqlite"
+        and url.database not in (None, ":memory:")
+        and not url.query.get("uri")
+    ):
+        url = url.set(database=str(Path(url.database).resolve()))
+    key = (url, None if url else str(get_config().metadata_db.resolve()))
+    with _store_lock:
+        if _store is None or _default_keys.get(_store, key) != key:
+            _store = SQLMetadataStore(db_url=url) if url else SQLMetadataStore(db_path=key[1])
+            _default_keys[_store] = key
+        return _store
 
 
-def find_run_across_stores(run_id: str) -> tuple[dict | None, SQLMetadataStore | None]:
-    """Locate a run in any known store, returning ``(run, store)``.
+def iter_metadata_stores():
+    from flowyml.storage.run_stores import available_run_stores
 
-    The run is annotated with its owning project when the store knows one and
-    the record does not already carry it.
-    """
-    for project_name, store in iter_metadata_stores():
-        run = store.load_run(run_id)
-        if run:
-            if project_name and not run.get("project"):
-                run["project"] = project_name
-            return run, store
-    return None, None
+    return list(available_run_stores(get_store()))
+
+
+def find_run_across_stores(run_id: str):
+    """Locate a run across configured stores, preserving the public lookup API."""
+    from flowyml.storage.run_stores import find_stored_run
+
+    return find_stored_run(run_id, stores=list(iter_metadata_stores()))

@@ -36,9 +36,7 @@ export function ProjectProvider({ children }) {
         }
     }, [selectedProject]);
 
-    const selectProject = (projectName) => {
-        setSelectedProject(projectName);
-    };
+    const selectProject = setSelectedProject;
 
     const clearProject = () => {
         setSelectedProject(null);

@@ -29,15 +29,16 @@ if PANDAS_AVAILABLE:
             path.mkdir(parents=True, exist_ok=True)
 
             if isinstance(obj, pd.DataFrame):
-                # Save DataFrame as parquet (efficient) or CSV (fallback)
+                # Pickle preserves extension dtypes and indexes when a Parquet
+                # engine is unavailable or cannot represent the frame.
                 try:
                     data_path = path / "data.parquet"
                     obj.to_parquet(data_path, index=True)
                     format_used = "parquet"
                 except Exception:
-                    data_path = path / "data.csv"
-                    obj.to_csv(data_path, index=True)
-                    format_used = "csv"
+                    data_path.unlink(missing_ok=True)
+                    obj.to_pickle(path / "data.pkl")
+                    format_used = "pickle"
 
                 # Save metadata
                 metadata = {
@@ -45,12 +46,12 @@ if PANDAS_AVAILABLE:
                     "format": format_used,
                     "shape": list(obj.shape),
                     "columns": obj.columns.tolist(),
-                    "dtypes": {col: str(dtype) for col, dtype in obj.dtypes.items()},
+                    "dtypes": {str(col): str(dtype) for col, dtype in obj.dtypes.items()},
                     "index_name": obj.index.name,
                 }
 
                 with open(path / "metadata.json", "w") as f:
-                    json.dump(metadata, f, indent=2)
+                    json.dump(metadata, f, indent=2, default=str)
 
             elif isinstance(obj, pd.Series):
                 # Save Series
@@ -59,9 +60,9 @@ if PANDAS_AVAILABLE:
                     obj.to_frame().to_parquet(data_path, index=True)
                     format_used = "parquet"
                 except Exception:
-                    data_path = path / "data.csv"
-                    obj.to_csv(data_path, index=True, header=True)
-                    format_used = "csv"
+                    data_path.unlink(missing_ok=True)
+                    obj.to_pickle(path / "data.pkl")
+                    format_used = "pickle"
 
                 metadata = {
                     "type": "pandas_series",
@@ -73,7 +74,7 @@ if PANDAS_AVAILABLE:
                 }
 
                 with open(path / "metadata.json", "w") as f:
-                    json.dump(metadata, f, indent=2)
+                    json.dump(metadata, f, indent=2, default=str)
 
         def load(self, path: Path) -> Any:
             """Load Pandas object from path.
@@ -94,6 +95,8 @@ if PANDAS_AVAILABLE:
 
             obj_type = metadata.get("type", "pandas_dataframe")
             format_used = metadata.get("format", "parquet")
+            if format_used == "pickle":
+                return pd.read_pickle(path / "data.pkl")
 
             if obj_type == "pandas_dataframe":
                 if format_used == "parquet":
@@ -107,13 +110,16 @@ if PANDAS_AVAILABLE:
                 if format_used == "parquet":
                     data_path = path / "data.parquet"
                     df = pd.read_parquet(data_path)
-                    return df.iloc[:, 0]
+                    series = df.iloc[:, 0]
                 else:
                     data_path = path / "data.csv"
                     series = pd.read_csv(data_path, index_col=0)
                     if isinstance(series, pd.DataFrame):
                         series = series.iloc[:, 0]
-                    return series
+                # to_frame() and CSV both assign a column header to an unnamed Series.
+                name = metadata.get("name", series.name)
+                series.name = tuple(name) if isinstance(name, list) else name
+                return series
 
             else:
                 raise ValueError(f"Unknown Pandas object type: {obj_type}")

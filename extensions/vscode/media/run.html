@@ -1,0 +1,29 @@
+<main class="run-page">
+    <div class="run-hero">
+        <header class="run-head">
+            <div class="identity"><span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg></span><h1 id="run-title">Run overview</h1><span id="run-status" class="state" hidden></span></div>
+            <div class="actions">
+                <button id="dag" class="quiet" hidden><svg class="icon" aria-hidden="true"><use href="#i-graph"/></svg>View DAG</button>
+                <button id="logs" class="primary"><svg class="icon" aria-hidden="true"><use href="#i-logs"/></svg>Follow logs</button>
+                <button id="json" class="quiet"><svg class="icon" aria-hidden="true"><use href="#i-step"/></svg>Open JSON</button>
+                <button id="refresh" class="quiet" title="Reload the recorded run"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh</button>
+            </div>
+        </header>
+        <div class="run-id" id="id-row" hidden><span>Run ID</span><code id="run-id"></code><button class="quiet" id="copy" aria-label="Copy run ID" title="Copy run ID">Copy</button></div>
+        <p id="activity" class="muted" role="status">Loading recorded run…</p>
+    </div>
+    <div id="issue" class="alert" role="alert"></div>
+    <section id="overview" aria-label="Run overview" hidden>
+        <dl id="facts"></dl>
+        <div id="run-errors" class="alert"></div>
+        <div class="detail-nav">
+            <div class="tabs" role="tablist" aria-label="Run details">
+                <button role="tab" id="tab-steps" aria-controls="content" data-tab="steps">Steps <span class="count"></span></button>
+                <button role="tab" id="tab-metrics" aria-controls="content" data-tab="metrics">Metrics <span class="count"></span></button>
+                <button role="tab" id="tab-artifacts" aria-controls="content" data-tab="artifacts">Artifacts <span class="count"></span></button>
+            </div>
+            <button id="failures" class="quiet" aria-pressed="false" hidden>Failed only</button>
+        </div>
+        <section id="content" role="tabpanel" aria-labelledby="tab-steps" tabindex="0"></section>
+    </section>
+</main>

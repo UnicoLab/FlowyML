@@ -1,15 +1,4 @@
 """Verification tests for deployment and logging enhancements."""
-import pytest
-from unittest.mock import MagicMock
-import sys
-
-# Mock external cloud libs for import check
-sys.modules["google.cloud"] = MagicMock()
-sys.modules["google.cloud.aiplatform"] = MagicMock()
-sys.modules["google.cloud.storage"] = MagicMock()
-sys.modules["google.cloud.logging"] = MagicMock()
-sys.modules["boto3"] = MagicMock()
-
 from flowyml.plugins.base import PluginType
 from flowyml.stacks.components import ComponentType, Orchestrator
 from flowyml.stacks.gcp import GCPStack

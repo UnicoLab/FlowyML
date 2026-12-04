@@ -32,13 +32,13 @@ describe('api helpers', () => {
         it('uses a relative URL so requests stay on the page origin', async () => {
             const { fetchApi } = await loadFresh({ execution_mode: 'local' });
             await fetchApi('/api/runs/');
-            expect(global.fetch).toHaveBeenLastCalledWith('/api/runs/', {});
+            expect(global.fetch).toHaveBeenLastCalledWith('/api/runs/', { credentials: 'include' });
         });
 
         it('normalises an endpoint that is missing its leading slash', async () => {
             const { fetchApi } = await loadFresh({ execution_mode: 'local' });
             await fetchApi('api/runs/');
-            expect(global.fetch).toHaveBeenLastCalledWith('/api/runs/', {});
+            expect(global.fetch).toHaveBeenLastCalledWith('/api/runs/', { credentials: 'include' });
         });
 
         it('builds a ws:// URL from the page host', async () => {
@@ -66,7 +66,7 @@ describe('api helpers', () => {
         it('prefixes requests with the configured server URL', async () => {
             const { fetchApi } = await loadFresh(remote);
             await fetchApi('/api/runs/');
-            expect(global.fetch).toHaveBeenLastCalledWith('https://api.example.com/api/runs/', {});
+            expect(global.fetch).toHaveBeenLastCalledWith('https://api.example.com/api/runs/', { credentials: 'include' });
         });
 
         it('points WebSockets at the API origin, not the page origin', async () => {
@@ -84,18 +84,19 @@ describe('api helpers', () => {
             await fetchApi('/api/runs/', options);
             expect(global.fetch).toHaveBeenLastCalledWith(
                 'https://api.example.com/api/runs/',
-                options,
+                { credentials: 'include', ...options },
             );
         });
     });
 
     describe('when the config request fails', () => {
-        it('falls back to local mode instead of throwing', async () => {
+        it('reports failed route discovery before sending an API request', async () => {
             vi.resetModules();
             global.fetch = vi.fn().mockRejectedValue(new Error('offline'));
             vi.spyOn(console, 'error').mockImplementation(() => {});
-            const { getConfig } = await import('../api');
-            expect(await getConfig()).toEqual({ execution_mode: 'local' });
+            const { fetchApi } = await import('../api');
+            await expect(fetchApi('/api/runs/')).rejects.toThrow('offline');
+            expect(global.fetch.mock.calls.every(([url]) => url === '/api/config')).toBe(true);
         });
     });
 });

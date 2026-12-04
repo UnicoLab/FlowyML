@@ -82,3 +82,17 @@ def test_load_plugins_invalid_config(registry):
             registry.load_plugins_from_config("bad.yaml")
 
     assert set(registry.list_orchestrators()) == before
+
+
+def test_updating_configuration_normalizes_paths_before_applying_values(tmp_path, monkeypatch):
+    from flowyml.utils import config
+
+    current = config.FlowymlConfig(projects_dir=tmp_path)
+    monkeypatch.setattr(config, "_global_config", current)
+    config.update_config(projects_dir=str(tmp_path / "projects"), runs_dir=str(tmp_path / "runs"))
+    assert current.projects_dir.resolve() == tmp_path / "projects"
+    assert current.runs_dir == tmp_path / "runs"
+
+    with pytest.raises(TypeError):
+        config.update_config(projects_dir=str(tmp_path / "other"), runs_dir=None)
+    assert current.projects_dir == tmp_path / "projects"

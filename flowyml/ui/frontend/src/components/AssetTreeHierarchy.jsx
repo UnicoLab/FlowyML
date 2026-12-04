@@ -22,6 +22,7 @@ import {
     GitBranch
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
+import { producerProject, runPath } from '../utils/runPath';
 import { formatDate } from '../utils/date';
 import { downloadArtifactById } from '../utils/downloads';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -150,9 +151,9 @@ export function AssetTreeHierarchy({ projectId, onAssetSelect, compact = false }
                 // Determine what to fetch based on projectId
                 const endpoints = projectId
                     ? [
-                        fetchApi(`/api/pipelines/?project=${projectId}`),
-                        fetchApi(`/api/runs/?project=${projectId}&limit=200`),
-                        fetchApi(`/api/assets/?project=${projectId}&limit=500`)
+                        fetchApi(`/api/pipelines/?project=${encodeURIComponent(projectId)}`),
+                        fetchApi(`/api/runs/?project=${encodeURIComponent(projectId)}&limit=200`),
+                        fetchApi(`/api/assets/?project=${encodeURIComponent(projectId)}&limit=500`)
                     ]
                     : [
                         fetchApi('/api/pipelines/?limit=100'),
@@ -213,41 +214,20 @@ export function AssetTreeHierarchy({ projectId, onAssetSelect, compact = false }
         );
     };
 
-    const getArtifactsForRun = (runId, run = null) => {
-        // Match artifacts by run_id (exact match or partial match for truncated IDs)
-        let artifacts = data.artifacts.filter(a => {
-            // Exact match
-            if (a.run_id === runId) return true;
+    const getArtifactsForRun = (run) => data.artifacts.filter(asset => {
+        if (assetTypeFilter !== 'all' && asset.type?.toLowerCase() !== assetTypeFilter) return false;
+        const owner = producerProject(asset);
+        if (owner !== undefined && owner !== run.project) return false;
+        if (asset.run_id === run.run_id) return true;
+        // A legacy truncated ID is usable only when it identifies a single producer.
+        if (!asset.run_id || !run.run_id.startsWith(asset.run_id)) return false;
+        return data.runs.filter(r => (owner === undefined || r.project === owner)
+            && r.run_id.startsWith(asset.run_id)).length === 1;
+    });
 
-            // Partial match (run_id might be truncated in display)
-            if (runId && a.run_id && (
-                a.run_id.startsWith(runId) ||
-                runId.startsWith(a.run_id) ||
-                a.run_id.includes(runId) ||
-                runId.includes(a.run_id)
-            )) return true;
-
-            // Match by artifact_id containing run_id
-            if (runId && a.artifact_id && a.artifact_id.includes(runId)) return true;
-
-            // Match by pipeline_name if available
-            if (run && a.pipeline_name && a.pipeline_name === run.pipeline_name) return true;
-
-            return false;
-        });
-
-        // Apply asset type filter
-        if (assetTypeFilter !== 'all') {
-            artifacts = artifacts.filter(a => a.type?.toLowerCase() === assetTypeFilter);
-        }
-
-        return artifacts;
-    };
-
-    // Get all artifacts for a pipeline (regardless of run matching)
     const getArtifactsForPipeline = (pipelineName, projectName) => {
         let artifacts = data.artifacts.filter(a => {
-            // Match by pipeline_name
+            if (projectName !== null && a.project !== projectName) return false;
             if (a.pipeline_name === pipelineName) return true;
 
             // Match by project if pipeline_name is not set on artifact
@@ -414,7 +394,7 @@ export function AssetTreeHierarchy({ projectId, onAssetSelect, compact = false }
     };
 
     const renderRun = (run, baseLevel) => {
-        const artifacts = getArtifactsForRun(run.run_id, run);
+        const artifacts = getArtifactsForRun(run);
         const modelCount = artifacts.filter(a => a.type?.toLowerCase() === 'model').length;
 
         return (
@@ -443,7 +423,7 @@ export function AssetTreeHierarchy({ projectId, onAssetSelect, compact = false }
                     <div className="flex items-center gap-2">
                         <span className="text-xs text-slate-400">{formatDate(run.created)}</span>
                         <Link
-                            to={`/runs/${run.run_id}`}
+                            to={runPath(run.run_id, run.project)}
                             className="text-xs text-blue-500 hover:underline"
                             onClick={(e) => e.stopPropagation()}
                         >
@@ -501,7 +481,7 @@ export function AssetTreeHierarchy({ projectId, onAssetSelect, compact = false }
                         <button
                             onClick={(e) => {
                                 e.stopPropagation();
-                                downloadArtifactById(artifact.artifact_id);
+                                downloadArtifactById(artifact.artifact_id, artifact.project);
                             }}
                             className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-40"
                             disabled={!artifact.artifact_id}

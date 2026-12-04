@@ -2,6 +2,10 @@
 
 from enum import Enum
 
+UNSUCCESSFUL_RUN_STATES = frozenset({"failed", "cancelled", "canceled", "stopped"})
+TERMINAL_RUN_STATES = UNSUCCESSFUL_RUN_STATES | {"completed", "succeeded", "success", "skipped", "cached"}
+STOPPING_RUN_STATES = frozenset({"stopping", "cancelling", "canceling"})
+
 
 class ExecutionStatus(str, Enum):
     """Status of a pipeline or step execution."""

@@ -1,5 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { fetchApi } from '../../utils/api';
+import { runPath } from '../../utils/runPath';
+import { Link } from 'react-router-dom';
 import { Calendar, Play, Pause, Trash2, Plus, Clock, CheckCircle, XCircle, Activity, Globe, History, AlertCircle } from 'lucide-react';
 import { formatDate } from '../../utils/date';
 import { DataView } from '../../components/ui/DataView';
@@ -42,7 +44,7 @@ export function Schedules() {
 
     const fetchData = async () => {
         try {
-            const projectParam = selectedProject ? `?project=${selectedProject}` : '';
+            const projectParam = selectedProject ? `?project=${encodeURIComponent(selectedProject)}` : '';
             const [schedulesRes, pipelinesRes, healthRes] = await Promise.all([
                 fetchApi(`/api/schedules/${projectParam}`),
                 fetchApi(`/api/schedules/registered-pipelines${projectParam}`),
@@ -70,7 +72,7 @@ export function Schedules() {
     const fetchHistory = async (scheduleName) => {
         setHistoryLoading(true);
         try {
-            const res = await fetchApi(`/api/schedules/${scheduleName}/history`);
+            const res = await fetchApi(`/api/schedules/${encodeURIComponent(scheduleName)}/history`);
             const data = await res.json();
             setHistory(data);
         } catch (error) {
@@ -123,7 +125,7 @@ export function Schedules() {
     const toggleSchedule = async (name, enabled) => {
         try {
             const action = enabled ? 'disable' : 'enable';
-            await fetchApi(`/api/schedules/${name}/${action}`, { method: 'POST' });
+            await fetchApi(`/api/schedules/${encodeURIComponent(name)}/${action}`, { method: 'POST' });
             fetchData();
         } catch (error) {
             console.error('Failed to toggle schedule:', error);
@@ -133,7 +135,7 @@ export function Schedules() {
     const deleteSchedule = async (name) => {
         if (!confirm(`Delete schedule "${name}"?`)) return;
         try {
-            await fetchApi(`/api/schedules/${name}`, { method: 'DELETE' });
+            await fetchApi(`/api/schedules/${encodeURIComponent(name)}`, { method: 'DELETE' });
             fetchData();
         } catch (error) {
             console.error('Failed to delete schedule:', error);
@@ -553,19 +555,20 @@ export function Schedules() {
                                 {history.map((run, i) => (
                                     <div key={i} className="flex items-center justify-between p-4 bg-slate-50 dark:bg-slate-900 rounded-xl border border-slate-100 dark:border-slate-700">
                                         <div className="flex items-center gap-4">
-                                            <div className={`p-2 rounded-full ${run.success ? 'bg-emerald-100 text-emerald-600' : 'bg-rose-100 text-rose-600'}`}>
-                                                {run.success ? <CheckCircle size={16} /> : <AlertCircle size={16} />}
+                                            <div className={`p-2 rounded-full ${run.success == null ? 'bg-slate-100 text-slate-600' : run.success ? 'bg-emerald-100 text-emerald-600' : 'bg-rose-100 text-rose-600'}`}>
+                                                {run.success == null ? <Clock size={16} /> : run.success ? <CheckCircle size={16} /> : <AlertCircle size={16} />}
                                             </div>
                                             <div>
                                                 <div className="font-medium text-slate-900 dark:text-white">
-                                                    {formatDate(run.started_at, 'MMM d, yyyy HH:mm:ss')}
+                                                    {formatDate(run.started_at, 'MMM d, yyyy HH:mm:ss')} · {run.status}
                                                 </div>
+                                                {run.run_id && <Link className="text-xs underline" to={runPath(run.run_id, run.project)}>{run.run_id}</Link>}
                                                 <div className="text-xs text-slate-500">
-                                                    Duration: {run.duration_seconds ? `${run.duration_seconds.toFixed(2)}s` : 'N/A'}
+                                                    Duration: {run.duration_seconds != null ? `${run.duration_seconds.toFixed(2)}s` : 'N/A'}
                                                 </div>
                                             </div>
                                         </div>
-                                        {!run.success && (
+                                        {run.error && (
                                             <div className="text-sm text-rose-600 max-w-xs truncate" title={run.error}>
                                                 {run.error}
                                             </div>

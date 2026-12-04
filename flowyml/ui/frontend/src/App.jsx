@@ -14,7 +14,9 @@ function App() {
             <ThemeProvider>
                 <ProjectProvider>
                     <ToastProvider>
-                        <RouterProvider router={router} />
+                        <RouterProvider router={router} fallbackElement={
+                            <div role="status" className="p-6 text-slate-500">Loading…</div>
+                        } />
                     </ToastProvider>
                 </ProjectProvider>
             </ThemeProvider>

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { fetchApi } from '../../utils/api';
-import { Link } from 'react-router-dom';
+import { fetchProjectData, scopedPath } from '../../utils/projectData';
+import { useSearchParams } from 'react-router-dom';
 import { Layers, Play, Clock, CheckCircle, XCircle, TrendingUp, Calendar, Activity, ArrowRight, Zap, FolderPlus } from 'lucide-react';
 import { Card } from '../../components/ui/Card';
 import { Badge } from '../../components/ui/Badge';
@@ -11,37 +11,37 @@ import { NavigationTree } from '../../components/NavigationTree';
 import { PipelineDetailsPanel } from '../../components/PipelineDetailsPanel';
 
 export function Pipelines() {
+    const { selectedProject } = useProject();
+    const [params] = useSearchParams();
+    const initialName = params.get('name');
+    return <PipelineExplorer key={JSON.stringify([selectedProject, initialName])}
+        selectedProject={selectedProject} initialName={initialName} />;
+}
+
+function PipelineExplorer({ selectedProject, initialName }) {
     const [pipelines, setPipelines] = useState([]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
     const [selectedPipeline, setSelectedPipeline] = useState(null);
-    const { selectedProject } = useProject();
-
-    const fetchData = async () => {
-        setLoading(true);
-        setError(null);
-        try {
-            const pipelinesUrl = selectedProject
-                ? `/api/pipelines/?project=${encodeURIComponent(selectedProject)}`
-                : '/api/pipelines/';
-
-            const pipelinesRes = await fetchApi(pipelinesUrl);
-            if (!pipelinesRes.ok) throw new Error(`Failed to fetch pipelines: ${pipelinesRes.statusText}`);
-
-            const pipelinesData = await pipelinesRes.json();
-
-            setPipelines(pipelinesData.pipelines || []);
-        } catch (err) {
-            console.error(err);
-            setError(err.message);
-        } finally {
-            setLoading(false);
-        }
-    };
+    const [revision, setRevision] = useState(0);
 
     useEffect(() => {
-        fetchData();
-    }, [selectedProject]);
+        const controller = new AbortController();
+        setLoading(true);
+        setError(null);
+        fetchProjectData(scopedPath('/api/pipelines/', selectedProject), controller.signal)
+            .then(data => {
+                if (controller.signal.aborted) return;
+                const current = data.pipelines || [];
+                setPipelines(current);
+                setSelectedPipeline(previous => previous
+                    ? current.find(p => p.name === previous.name && p.project === previous.project) || null
+                    : current.find(p => p.name === initialName) || null);
+            })
+            .catch(err => { if (!controller.signal.aborted) setError(err.message); })
+            .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+        return () => controller.abort();
+    }, [selectedProject, initialName, revision]);
 
     const handlePipelineSelect = (pipeline) => {
         setSelectedPipeline(pipeline);
@@ -55,7 +55,7 @@ export function Pipelines() {
                     <h3 className="text-lg font-bold text-red-700 dark:text-red-300 mb-2">Failed to load pipelines</h3>
                     <p className="text-red-600 dark:text-red-400 mb-6">{error}</p>
                     <button
-                        onClick={() => window.location.reload()}
+                        onClick={() => setRevision(n => n + 1)}
                         className="px-4 py-2 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg shadow-sm hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors text-slate-700 dark:text-slate-300 font-medium"
                     >
                         Retry Connection
@@ -94,9 +94,11 @@ export function Pipelines() {
                             <div className="flex-1 min-h-0">
                                 <NavigationTree
                                     mode="pipelines"
+                                    items={pipelines}
+                                    loading={loading}
                                     projectId={selectedProject}
                                     onSelect={handlePipelineSelect}
-                                    selectedId={selectedPipeline?.name}
+                                    selectedId={selectedPipeline && JSON.stringify([selectedPipeline.project, selectedPipeline.name])}
                                 />
                             </div>
                         </div>
@@ -105,9 +107,10 @@ export function Pipelines() {
                         <div className="flex-1 min-w-0 bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden shadow-sm">
                             {selectedPipeline ? (
                                 <PipelineDetailsPanel
+                                    key={JSON.stringify([selectedPipeline.project, selectedPipeline.name])}
                                     pipeline={selectedPipeline}
                                     onClose={() => setSelectedPipeline(null)}
-                                    onProjectUpdate={fetchData}
+                                    onProjectUpdate={() => setRevision(n => n + 1)}
                                 />
                             ) : (
                                 <div className="h-full flex flex-col items-center justify-center text-center p-8 bg-slate-50/50 dark:bg-slate-900/50">

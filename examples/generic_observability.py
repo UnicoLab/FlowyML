@@ -5,7 +5,7 @@ Works with ANY GenAI framework — CrewAI, AutoGen, Haystack, DSPy, or custom co
 No framework-specific dependencies needed.
 
 Requirements:
-    pip install flowyml
+    pip install "flowyml[basic]"
 
 Usage:
     python examples/generic_observability.py

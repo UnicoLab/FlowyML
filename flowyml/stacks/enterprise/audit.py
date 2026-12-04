@@ -22,6 +22,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 from flowyml.stacks.enterprise.execution import ExecutionContext
+from flowyml.storage.run_stores import run_start_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -232,7 +233,7 @@ class AuditStore:
             )
             return None
 
-    def list_records(self, limit: int = 50) -> list[AuditRecord]:
+    def list_records(self, limit: int | None = 50) -> list[AuditRecord]:
         """List recent audit records, sorted by start time descending.
 
         Args:
@@ -245,20 +246,15 @@ class AuditStore:
             return []
 
         records: list[AuditRecord] = []
-        json_files = sorted(
-            self._audit_dir.glob("*.json"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-
-        for path in json_files[:limit]:
+        for path in self._audit_dir.glob("*.json"):
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 records.append(AuditRecord.model_validate(data))
             except Exception as exc:
                 logger.warning("Skipping corrupt audit file '%s': %s", path, exc)
 
-        return records
+        records.sort(key=lambda rec: (run_start_timestamp(rec.started_at), rec.run_id), reverse=True)
+        return records[:limit]
 
     def export(self, run_id: str, output_format: str = "json") -> str:
         """Export an audit record as a serialised string.
@@ -310,7 +306,9 @@ class AuditStore:
         Returns:
             ``Path`` object.
         """
-        return self._audit_dir / f"{run_id}.json"
+        from flowyml.utils.run_logs import run_directory
+
+        return run_directory(self._audit_dir, run_id).with_name(f"{run_id}.json")
 
     def _persist(self, audit: AuditRecord) -> None:
         """Write an audit record to disk as JSON.

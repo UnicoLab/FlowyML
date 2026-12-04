@@ -818,6 +818,7 @@ class FlowyMLApp(App):
 
             tbls = {
                 "runs": s.runs,
+                "step_heartbeats": s.step_heartbeats,
                 "artifacts": s.artifacts,
                 "metrics": s.metrics,
                 "model_metrics": s.model_metrics,
@@ -835,6 +836,7 @@ class FlowyMLApp(App):
                     total = 0
                     for n in [
                         "experiment_runs",
+                        "step_heartbeats",
                         "metrics",
                         "model_metrics",
                         "parameters",
@@ -856,7 +858,7 @@ class FlowyMLApp(App):
                     t = tbls.get(table_name)
                     if t is not None:
                         if table_name == "runs":
-                            for dep in ["experiment_runs", "metrics", "parameters", "artifacts"]:
+                            for dep in ["experiment_runs", "step_heartbeats", "metrics", "parameters", "artifacts"]:
                                 conn.execute(sa_delete(tbls[dep]))
                         elif table_name == "experiments":
                             conn.execute(sa_delete(tbls["experiment_runs"]))

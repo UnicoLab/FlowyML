@@ -1,232 +1,138 @@
 """Experiment tracking CLI commands."""
 
 from typing import Any
-from pathlib import Path
 import json
 
 
-def list_experiments_cmd(limit: int = 10, pipeline: str | None = None) -> list[dict[str, Any]]:
-    """List experiments.
+def list_experiments_cmd(
+    limit: int = 10,
+    pipeline: str | None = None,
+    project: str | None = None,
+) -> list[dict[str, Any]]:
+    """List stored experiments and historical file-only experiments."""
+    from flowyml.ui.backend.dependencies import iter_metadata_stores
+    from flowyml.ui.backend.project_scope import ProjectRecords
+    from flowyml.utils.config import get_config
 
-    Args:
-        limit: Maximum number of experiments to return
-        pipeline: Filter by pipeline name
-
-    Returns:
-        List of experiment dictionaries
-    """
-    experiments_dir = Path(".flowyml/experiments")
-
-    if not experiments_dir.exists():
-        return []
-
-    experiments = []
-
-    for exp_file in experiments_dir.glob("*.json"):
+    records = ProjectRecords(iter_metadata_stores())
+    experiments = {(row["project"], row["experiment_id"]): row for row in records.experiments(project, pipeline)}
+    for path in get_config().experiments_dir.glob("*.json"):
         try:
-            with open(exp_file) as f:
-                exp_data = json.load(f)
-
-            # Filter by pipeline if specified
-            if pipeline and exp_data.get("pipeline_name") != pipeline:
-                continue
-
-            experiments.append(exp_data)
-        except Exception:
+            row = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
             continue
+        if not isinstance(row, dict) or not row.get("name"):
+            continue
+        owner = row.get("project") or None
+        if project is not None and owner != (project or None) or pipeline and row.get("pipeline_name") != pipeline:
+            continue
+        experiments.setdefault((owner, row.get("experiment_id") or row["name"]), row)
+    return sorted(experiments.values(), key=lambda row: str(row.get("created_at") or ""), reverse=True)[:limit]
 
-    # Sort by created_at
-    experiments.sort(key=lambda x: x.get("created_at", ""), reverse=True)
 
-    return experiments[:limit]
-
-
-def compare_runs(run_ids: list[str]) -> str:
-    """Compare multiple experiment runs.
-
-    Args:
-        run_ids: List of run IDs to compare
-
-    Returns:
-        Formatted comparison string
-    """
+def _experiment_run(run_id, project):
+    from flowyml.storage.run_stores import find_stored_run
     from flowyml.tracking.runs import Run
+    from flowyml.ui.backend.dependencies import iter_metadata_stores
 
-    runs = []
-    for run_id in run_ids:
-        run_path = Path(f".flowyml/runs/{run_id}.json")
-        if run_path.exists():
-            run = Run.load(run_path)
-            runs.append(run)
+    row, store = find_stored_run(run_id, iter_metadata_stores(), project=project)
+    if row is not None:
+        tracked = Run.load(run_id, file_record=row)
+    elif project is None:
+        tracked = Run.load(run_id)
+    else:
+        tracked = None
+    if row is None and tracked is None:
+        raise FileNotFoundError(f"Run {run_id!r} was not found")
+    record = tracked.metadata.to_dict() if tracked else {}
+    row = row or {}
+    metrics = {m["name"]: m["value"] for m in store.get_metrics(run_id)} if store else {}
+    return {
+        "run_id": run_id,
+        "project": row.get("project"),
+        "status": row.get("status") or record.get("status"),
+        "start_time": row.get("start_time") or record.get("started_at"),
+        "duration": row.get("duration")
+        if row.get("duration") is not None
+        else (tracked.get_duration() if tracked else None),
+        "metrics": {**metrics, **(record.get("metrics") or {}), **(row.get("metrics") or {})},
+        "parameters": {**(record.get("parameters") or {}), **(row.get("parameters") or {})},
+    }
 
-    if not runs:
-        return "No runs found"
 
-    # Build comparison table
-    lines = []
-    lines.append("\nRun Comparison:")
-    lines.append("-" * 80)
+def _duration(run):
+    value = run["duration"]
+    return f"{value:.2f}s" if value is not None else "N/A"
 
-    # Headers
-    lines.append(f"{'Metric':<30} " + " ".join(f"{r.id[:8]:>12}" for r in runs))
-    lines.append("-" * 80)
 
-    # Get all metric names
-    all_metrics = set()
-    for run in runs:
-        all_metrics.update(run.metadata.metrics.keys())
-
-    # Print metrics
-    for metric in sorted(all_metrics):
-        values = []
-        for run in runs:
-            value = run.metadata.metrics.get(metric, "-")
-            if isinstance(value, float):
-                values.append(f"{value:>12.4f}")
-            else:
-                values.append(f"{str(value):>12}")
-
-        lines.append(f"{metric:<30} " + " ".join(values))
-
-    lines.append("-" * 80)
-
-    # Get all parameter names
-    all_params = set()
-    for run in runs:
-        all_params.update(run.metadata.parameters.keys())
-
-    if all_params:
-        lines.append("\nParameters:")
-        lines.append("-" * 80)
-
-        for param in sorted(all_params):
-            values = []
-            for run in runs:
-                value = run.metadata.parameters.get(param, "-")
-                values.append(f"{str(value):>12}")
-
-            lines.append(f"{param:<30} " + " ".join(values))
-
-        lines.append("-" * 80)
-
-    # Duration
-    lines.append("\nDuration:")
-    durations = [f"{r.metadata.duration:>12.2f}s" if r.metadata.duration else f"{'N/A':>12}" for r in runs]
-    lines.append(f"{'Time':<30} " + " ".join(durations))
-
-    lines.append("-" * 80)
-
+def compare_runs(run_ids: list[str], projects: tuple[str, ...] = ()) -> str:
+    """Compare selected runs. A single project applies to every run."""
+    if len(projects) > 1 and len(projects) != len(run_ids):
+        raise ValueError("Supply one --project for all runs or one per run ID in order")
+    if len(projects) <= 1:
+        projects = (projects or (None,)) * len(run_ids)
+    runs = [_experiment_run(run_id, project) for run_id, project in zip(run_ids, projects, strict=True)]
+    headers = [f"{r['run_id']} ({r['project']})" if r["project"] else r["run_id"] for r in runs]
+    lines = ["Run Comparison", f"{'Metric':<30} " + "  ".join(headers)]
+    for group in ("metrics", "parameters"):
+        names = sorted({key for run in runs for key in run[group]})
+        if group == "parameters" and names:
+            lines.append("\nParameters")
+        for key in names:
+            values = [run[group].get(key, "-") for run in runs]
+            cells = [f"{v:>12.4f}" if isinstance(v, float) else f"{str(v):>12}" for v in values]
+            lines.append(f"{key:<30} " + " ".join(cells))
+    lines.append(f"{'Duration':<30} " + " ".join(f"{_duration(run):>12}" for run in runs))
     return "\n".join(lines)
 
 
-def export_experiment(run_id: str, export_format: str = "html") -> str:
-    """Export experiment run.
+def export_experiment(run_id: str, export_format: str = "html", *, project: str | None = None) -> str:
+    """Export a selected experiment run as HTML, JSON or Markdown."""
+    from flowyml.utils.config import get_config
 
-    Args:
-        run_id: Run ID to export
-        export_format: Export format (html, json, markdown)
-
-    Returns:
-        Path to exported file
-    """
-    from flowyml.tracking.runs import Run
-
-    run_path = Path(f".flowyml/runs/{run_id}.json")
-    if not run_path.exists():
-        raise FileNotFoundError(f"Run {run_id} not found")
-
-    run = Run.load(run_path)
-
-    output_dir = Path(".flowyml/exports")
-    output_dir.mkdir(parents=True, exist_ok=True)
-
+    run = _experiment_run(run_id, project)
     if export_format == "json":
-        output_file = output_dir / f"{run_id}.json"
-        run.save(output_file)
-
+        extension, content = "json", json.dumps(run, indent=2, ensure_ascii=False)
     elif export_format == "markdown":
-        output_file = output_dir / f"{run_id}.md"
-        markdown = generate_markdown_report(run)
-        with open(output_file, "w") as f:
-            f.write(markdown)
-
+        extension, content = "md", generate_markdown_report(run)
     elif export_format == "html":
-        output_file = output_dir / f"{run_id}.html"
-        html = generate_html_report(run)
-        with open(output_file, "w") as f:
-            f.write(html)
-
+        extension, content = "html", generate_html_report(run)
     else:
         raise ValueError(f"Unknown format: {export_format}")
-
-    return str(output_file)
+    output_dir = get_config().experiments_dir.parent / "exports"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output = output_dir / f"{run_id}.{extension}"
+    output.write_text(content, encoding="utf-8")
+    return str(output)
 
 
 def generate_markdown_report(run) -> str:
-    """Generate markdown report for run."""
-    lines = []
-    lines.append(f"# Run {run.id}")
-    lines.append(f"\n**Status:** {run.status}")
-    lines.append(f"**Duration:** {run.metadata.duration:.2f}s")
-    lines.append(f"**Started:** {run.metadata.start_time}")
-
-    if run.metadata.metrics:
-        lines.append("\n## Metrics")
-        for key, value in run.metadata.metrics.items():
-            lines.append(f"- **{key}:** {value}")
-
-    if run.metadata.parameters:
-        lines.append("\n## Parameters")
-        for key, value in run.metadata.parameters.items():
-            lines.append(f"- **{key}:** {value}")
-
-    return "\n".join(lines)
+    lines = [
+        f"# Run {run['run_id']}",
+        f"Status: {run['status']}",
+        f"Duration: {_duration(run)}",
+        f"Started: {run['start_time']}",
+    ]
+    for field in ("metrics", "parameters"):
+        if run[field]:
+            lines.extend([f"## {field.title()}", *(f"- **{k}** {v}" for k, v in run[field].items())])
+    return "\n\n".join(lines)
 
 
 def generate_html_report(run) -> str:
-    """Generate HTML report for run."""
-    html = f"""
-<!DOCTYPE html>
-<html>
-<head>
-    <title>Run {run.id}</title>
-    <style>
-        body {{ font-family: Arial, sans-serif; margin: 40px; }}
-        h1 {{ color: #333; }}
-        table {{ border-collapse: collapse; width: 100%; margin-top: 20px; }}
-        th, td {{ border: 1px solid #ddd; padding: 12px; text-align: left; }}
-        th {{ background-color: #4CAF50; color: white; }}
-        .status {{ font-weight: bold; color: #4CAF50; }}
-    </style>
-</head>
-<body>
-    <h1>Run {run.id}</h1>
-    <p><strong>Status:</strong> <span class="status">{run.status}</span></p>
-    <p><strong>Duration:</strong> {run.metadata.duration:.2f}s</p>
-    <p><strong>Started:</strong> {run.metadata.start_time}</p>
+    from html import escape
 
-    <h2>Metrics</h2>
-    <table>
-        <tr><th>Metric</th><th>Value</th></tr>
-"""
-
-    for key, value in run.metadata.metrics.items():
-        html += f"        <tr><td>{key}</td><td>{value}</td></tr>\n"
-
-    html += """
-    </table>
-
-    <h2>Parameters</h2>
-    <table>
-        <tr><th>Parameter</th><th>Value</th></tr>
-"""
-
-    for key, value in run.metadata.parameters.items():
-        html += f"        <tr><td>{key}</td><td>{value}</td></tr>\n"
-
-    html += """
-    </table>
-</body>
-</html>
-"""
-    return html
+    name = escape(run["run_id"])
+    lines = [
+        f'<!doctype html><html><head><meta charset="utf-8"><title>Run {name}</title></head><body>',
+        f"<h1>Run {name}</h1>",
+        f"<p>Status: {escape(str(run['status']))}</p>",
+        f"<p>Duration: {_duration(run)}</p>",
+        f"<p>Started: {escape(str(run['start_time']))}</p>",
+    ]
+    for field in ("metrics", "parameters"):
+        if run[field]:
+            lines.append(f"<h2>{field.title()}</h2><table><tr><th>Name</th><th>Value</th></tr>")
+            lines.extend(f"<tr><td>{escape(str(k))}</td><td>{escape(str(v))}</td></tr>" for k, v in run[field].items())
+            lines.append("</table>")
+    return "\n".join([*lines, "</body></html>"])

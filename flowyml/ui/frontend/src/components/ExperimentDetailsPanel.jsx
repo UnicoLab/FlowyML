@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { fetchApi } from '../utils/api';
+import { fetchProjectData, scopedPath } from '../utils/projectData';
+import { formatDate } from '../utils/date';
 import {
     FlaskConical,
     Calendar,
@@ -17,8 +18,8 @@ import {
 import { Card } from './ui/Card';
 import { Badge } from './ui/Badge';
 import { Button } from './ui/Button';
-import { formatDate } from '../utils/date';
 import { Link } from 'react-router-dom';
+import { runPath } from '../utils/runPath';
 import { motion } from 'framer-motion';
 import { StatusBadge } from './ui/ExecutionStatus';
 
@@ -26,40 +27,18 @@ export function ExperimentDetailsPanel({ experiment, onClose }) {
     const [runs, setRuns] = useState([]);
     const [loading, setLoading] = useState(false);
 
+    const [error, setError] = useState(null);
     useEffect(() => {
-        if (experiment) {
-            fetchRuns();
-        }
-    }, [experiment]);
-
-    const fetchRuns = async () => {
+        if (!experiment) return;
+        const controller = new AbortController();
+        const url = scopedPath(`/api/experiments/${encodeURIComponent(experiment.experiment_id)}`, experiment.project);
         setLoading(true);
-        try {
-            // Assuming we can filter runs by experiment name or ID
-            // If the API doesn't support filtering by experiment directly, we might need to fetch all and filter
-            // But let's assume there's a way or we use the pipeline name if available
-            const url = experiment.pipeline_name
-                ? `/api/runs?pipeline=${encodeURIComponent(experiment.pipeline_name)}&limit=50`
-                : `/api/runs?limit=50`; // Fallback
-
-            const res = await fetchApi(url);
-            const data = await res.json();
-
-            // Filter runs that belong to this experiment if possible
-            // This depends on how experiments are linked to runs in the backend
-            // For now, let's assume runs with the same pipeline name are relevant
-            const relevantRuns = data.runs.filter(r =>
-                r.pipeline_name === experiment.pipeline_name ||
-                (experiment.runs && experiment.runs.includes(r.run_id))
-            );
-
-            setRuns(relevantRuns);
-        } catch (error) {
-            console.error('Failed to fetch runs:', error);
-        } finally {
-            setLoading(false);
-        }
-    };
+        fetchProjectData(url, controller.signal)
+            .then(data => { if (!controller.signal.aborted) setRuns(data.runs || []); })
+            .catch(err => { if (!controller.signal.aborted) setError(err.message); })
+            .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+        return () => controller.abort();
+    }, [experiment]);
 
     if (!experiment) return null;
 
@@ -147,7 +126,7 @@ export function ExperimentDetailsPanel({ experiment, onClose }) {
                         <PlayCircle size={18} className="text-slate-400" />
                         Recent Runs
                     </h3>
-                    <Link to={`/runs?pipeline=${encodeURIComponent(experiment.pipeline_name || '')}`}>
+                    <Link to={scopedPath(`/experiments/${encodeURIComponent(experiment.experiment_id)}`, experiment.project)}>
                         <Button variant="ghost" size="sm" className="text-primary-600">
                             View All Runs <ArrowRight size={16} className="ml-1" />
                         </Button>
@@ -155,6 +134,7 @@ export function ExperimentDetailsPanel({ experiment, onClose }) {
                 </div>
 
                 <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50 dark:bg-slate-900/50">
+                    {error && <p role="alert" className="p-3 text-red-600">{error}</p>}
                     {loading ? (
                         <div className="flex justify-center py-8">
                             <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary-600"></div>
@@ -165,7 +145,7 @@ export function ExperimentDetailsPanel({ experiment, onClose }) {
                         </div>
                     ) : (
                         runs.map(run => (
-                            <Link key={run.run_id} to={`/runs/${run.run_id}`}>
+                            <Link key={run.run_id} to={runPath(run.run_id, run.project)}>
                                 <motion.div
                                     initial={{ opacity: 0, y: 10 }}
                                     animate={{ opacity: 1, y: 0 }}
@@ -182,7 +162,7 @@ export function ExperimentDetailsPanel({ experiment, onClose }) {
                                                 <div className="flex items-center gap-3 text-xs text-slate-500 mt-1">
                                                     <span className="flex items-center gap-1">
                                                         <Calendar size={12} />
-                                                        {formatDate(run.created || run.start_time, 'MMM d, HH:mm')}
+                                                        {formatDate(run.start_time || run.created_at, 'MMM d, HH:mm')}
                                                     </span>
                                                     <span className="flex items-center gap-1">
                                                         <Clock size={12} />

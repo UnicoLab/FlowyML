@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useSearchParams, Link } from 'react-router-dom';
-import { fetchApi } from '../../../utils/api';
+import { fetchProjectData, scopedPath } from '../../../utils/projectData';
 import { ArrowLeft, FlaskConical, Calendar, CheckCircle, XCircle, AlertTriangle, Activity, Clock, Layout } from 'lucide-react';
 import { Card } from '../../../components/ui/Card';
 import { Badge } from '../../../components/ui/Badge';
@@ -13,106 +13,37 @@ export function ExperimentComparisonPage() {
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
 
-    const idsParam = searchParams.get('ids');
-    const ids = idsParam ? idsParam.split(',').filter(Boolean) : [];
-
+    const query = searchParams.toString();
     useEffect(() => {
+        const params = new URLSearchParams(query);
+        const ids = params.has('id') ? params.getAll('id') : (params.get('ids') || '').split(',').filter(Boolean);
         if (ids.length < 2) {
             setError('Please select at least two experiments to compare.');
             setLoading(false);
             return;
         }
-        fetchData();
-    }, [idsParam]);
-
-    const fetchData = async () => {
+        const controller = new AbortController();
+        setError(null);
         setLoading(true);
-        try {
-            // 1. Fetch Experiments Details
-            // Since we don't have a bulk API, we fetch individually
-            // Ideally we'd have /api/experiments?ids=... or similar
-            // But we can just iterate.
-
-            // Note: Experiment API might not return run stats directly.
-            // We might need to fetch runs for each experiment to calculate stats if they aren't provided.
-            // Let's assume /api/experiments/{id} returns basic details.
-
-            // To get stats, we might need to fetch runs.
-            // Let's parallelize fetching experiment details.
-            // CAUTION: If /api/experiments/{id} doesn't exist, we might need to filter from the list API.
-            // Let's assume filtering from list API is safer if individual endpoint isn't guaranteed.
-            // Actually, usually detail endpoint exists. Let's try to map the list first since current API usage in Experiments page used list.
-
-            // Let's use the list endpoint with a filter if possible, or just fetch all and filter client side (not efficient but safe if list is small).
-            // Better: Fetch all experiments (like in main page) and find the ones we need.
-            // This is safer given we know /api/experiments/ endpoint works.
-
-            const res = await fetchApi('/api/experiments/?limit=1000'); // Fetch enough
-            const data = await res.json();
-            const allExperiments = data.experiments || [];
-
-            const selectedExperiments = allExperiments.filter(e => ids.includes(e.experiment_id));
-
-            // Now for each experiment, we need run stats.
-            // The list object might have run_count. But for success rate we need runs.
-            // Let's fetch runs for each selected experiment.
-            // This could be heavy, but it's "Comparison" page, user expects detail.
-
-            const enrichedExperiments = await Promise.all(selectedExperiments.map(async (exp) => {
-                try {
-                    // Fetch runs for this experiment.
-                    // Assuming we can filter by pipeline or if the backend supports filter by experiment
-                    // Looking at `ExperimentDetailsPanel`, it filters by pipeline_name AND run_id list.
-                    // Let's replicate that logic.
-
-                    const runsUrl = exp.pipeline_name
-                        ? `/api/runs?pipeline=${encodeURIComponent(exp.pipeline_name)}&limit=100`
-                        : `/api/runs?limit=100`;
-
-                    const runsRes = await fetchApi(runsUrl);
-                    const runsData = await runsRes.json();
-
-                    // Filter relevant runs
-                    const relevantRuns = (runsData.runs || []).filter(r =>
-                        r.pipeline_name === exp.pipeline_name ||
-                        (exp.runs && exp.runs.includes(r.run_id))
-                    );
-
-                    // Calculate stats
-                    const total = relevantRuns.length;
-                    const success = relevantRuns.filter(r => r.status === 'completed').length;
-                    const failed = relevantRuns.filter(r => r.status === 'failed').length;
-                    const durations = relevantRuns.map(r => r.duration || 0).filter(d => d > 0);
-                    const avgDuration = durations.length > 0
-                        ? durations.reduce((a, b) => a + b, 0) / durations.length
-                        : 0;
-
-                    return {
-                        ...exp,
-                        stats: {
-                            total,
-                            success,
-                            failed,
-                            avgDuration,
-                            successRate: total > 0 ? (success / total) * 100 : 0
-                        }
-                    };
-                } catch (e) {
-                    console.error(`Failed to fetch stats for experiment ${exp.name}`, e);
-                    return { ...exp, stats: { total: 0, success: 0, failed: 0, avgDuration: 0, successRate: 0 } };
+        Promise.all(ids.map(async id => {
+            const url = scopedPath(`/api/experiments/${encodeURIComponent(id)}`, params.get('project'));
+            const experiment = await fetchProjectData(url, controller.signal);
+            const runs = experiment.runs || [];
+            const success = runs.filter(r => r.status === 'completed').length;
+            const durations = runs.map(r => r.duration).filter(Number.isFinite);
+            return {
+                ...experiment,
+                stats: {
+                    total: runs.length, success, failed: runs.filter(r => r.status === 'failed').length,
+                    avgDuration: durations.length ? durations.reduce((sum, d) => sum + d, 0) / durations.length : 0,
+                    successRate: runs.length ? success * 100 / runs.length : 0
                 }
-            }));
-
-            // Sort by order of IDs in param to maintain user selection order
-            const ordered = ids.map(id => enrichedExperiments.find(e => e.experiment_id === id)).filter(Boolean);
-
-            setExperiments(ordered);
-        } catch (err) {
-            setError(err.message);
-        } finally {
-            setLoading(false);
-        }
-    };
+            };
+        })).then(data => { if (!controller.signal.aborted) setExperiments(data); })
+            .catch(err => { if (!controller.signal.aborted) setError(err.message); })
+            .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+        return () => controller.abort();
+    }, [query]);
 
     if (loading) {
         return (

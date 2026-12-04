@@ -48,6 +48,29 @@ class RemoteOrchestrator(Orchestrator):
         """
         return ExecutionStatus.RUNNING
 
+    def _log_messages(self, job_id, interval=None):
+        from flowyml.ui.backend.cloud_providers import AzureProvider, get_provider
+        from flowyml.ui.backend.provider_errors import open_log_client
+        from flowyml.ui.backend.run_logs import job_log_messages
+
+        config = self.to_dict()
+        scope = {k: config[k] for k in ("region", "subscription_id", "resource_group", "workspace_name") if k in config}
+        scope["platform"] = config["type"]
+        provider = get_provider(config["type"], scope)
+        if provider is None:
+            raise NotImplementedError(f"{self.name} has no cloud log provider")
+        if isinstance(provider, AzureProvider):
+            provider.client = open_log_client(self._client, interval)
+        yield from job_log_messages(provider, job_id, scope, interval)
+
+    def get_run_logs(self, job_id: str) -> str:
+        """Read the recorded output of the job and its worker tasks."""
+        return "\n".join(event["message"] for event in self._log_messages(job_id))
+
+    def stream_logs(self, job_id: str, poll_interval: float = 5.0):
+        """Yield new worker messages until the provider reports a terminal state."""
+        yield from self._log_messages(job_id, poll_interval)
+
     def fetch_step_statuses(self, job_id: str) -> dict[str, ExecutionStatus]:
         """Get status of individual steps in a remote run.
 

@@ -38,7 +38,21 @@ The `PipelineScheduler` provides:
 - **Distributed**: Coordinate across multiple servers (Redis/File locking)
 - **Execution History**: Track all scheduled run executions with metadata
 
-## Quick Start 🚀
+## Run a project pipeline on a schedule
+
+From the project containing `pipelines/train.py`, create a schedule and start the service.
+
+```bash
+flowyml schedule create train daily 02:30 --timezone Europe/Paris --stack local
+flowyml schedule list
+flowyml schedule start
+```
+
+The module exports `create_pipeline()` or `pipeline`, as for `flowyml run train`. The CLI stores the absolute project directory, pipeline and requested stack. The dashboard starts a scheduler when its server starts and can execute the same saved schedules. Set `FLOWYML_SCHEDULER_DB_PATH` to the same absolute SQLite path when launching either service from another directory.
+
+`flowyml schedule pause train` stops future launches. `flowyml schedule resume train` calculates the next future occurrence in the configured timezone. A run already launched continues.
+
+## Schedule a Python callback
 
 ```python
 from flowyml import Pipeline, PipelineScheduler, step
@@ -63,8 +77,8 @@ scheduler.schedule_daily(
     timezone="America/New_York"
 )
 
-# Start the scheduler
-scheduler.start()
+# Keep the callback and its scheduler alive.
+scheduler.start(blocking=True)
 ```
 
 ## Schedule Types 📅
@@ -134,13 +148,15 @@ scheduler.schedule_interval(
 
 ### Persistence 💾
 
-Schedules are automatically persisted to a local SQLite database (`.flowyml_scheduler.db`) using SQLAlchemy. This ensures that schedules are not lost if the application restarts and provides better type safety and database portability.
+The scheduler saves definitions and execution history in `.flowyml_scheduler.db` in the current directory by default. Local services sharing the same database reserve each occurrence in a SQLite transaction. A file lock prevents concurrent local execution of the same schedule. After downtime, the scheduler launches one overdue occurrence and computes the next future time.
 
-**Technical Details:**
-- Uses SQLAlchemy ORM for all database operations (no raw SQL queries)
-- Supports SQLite by default, with easy migration to PostgreSQL if needed
-- Automatic schema creation and migration
-- Transaction-safe operations
+The CLI and dashboard restore project pipeline files and registered, importable pipeline factories in a fresh worker process. Execution history links to the run ID returned by the pipeline. A historical DAG or an unconfigured template needs an executable pipeline file or factory before it can be scheduled.
+
+Python callbacks, including lambdas and dynamically assembled pipeline objects, run in their registering process. Register the callback again when restarting that program. Re-registering the same schedule definition preserves its saved pause and cadence. Existing schedule records created without an executable target are visible in listings and can be re-created with the source pipeline and stack.
+
+If a project path contains a literal `?`, older FlowyML versions could place its scheduler database at the path ending immediately before that character. Several projects may have shared that file. On upgrade, inspect the old file and recreate each verified schedule in its owning project with its original execution stack.
+
+If the scheduler process exits after claiming an occurrence, recovery marks the unfinished history entry failed with a diagnostic. Check the pipeline run or remote workspace before manually retrying an interrupted submission.
 
 To configure persistence:
 
@@ -172,7 +188,7 @@ scheduler = PipelineScheduler(config=config)
 
 ### Timezone Support 🌍
 
-All schedule methods accept a `timezone` argument. Requires `pytz`.
+Daily and hourly schedules use IANA timezones. They skip nonexistent local times during the spring transition and run once at a repeated time during the autumn transition. Intervals use elapsed seconds.
 
 ```python
 scheduler.schedule_daily(
@@ -201,7 +217,8 @@ The scheduler automatically tracks execution history for all scheduled runs, inc
 - Success/failure status
 - Duration
 - Error messages (if any)
-- Run IDs (for linking to pipeline runs in the UI)
+- Run IDs for opening the pipeline run in the dashboard
+- A `submitted` status when a remote stack accepts a job. Open the linked run to follow its provider status and logs.
 
 ```python
 # Get execution history for a schedule
@@ -251,7 +268,7 @@ The scheduler is fully integrated with the flowyml Backend API.
 **Endpoints**:
 - `GET /api/schedules`: List all schedules
 - `POST /api/schedules`: Create a new schedule
-- `GET /api/scheduler/health`: Get scheduler health metrics
+- `GET /api/schedules/health`: Get scheduler health metrics
 - `POST /api/schedules/{name}/enable`: Enable schedule
 - `POST /api/schedules/{name}/disable`: Disable schedule
 - `DELETE /api/schedules/{name}`: Delete schedule
@@ -263,19 +280,20 @@ The scheduler is fully integrated with the flowyml Backend API.
 Mount a volume to persist the scheduler database.
 
 ```dockerfile
-VOLUME /app/.flowyml_scheduler.db
-CMD ["python", "scheduler.py"]
+ENV FLOWYML_SCHEDULER_DB_PATH=/var/lib/flowyml/schedules.db
+VOLUME /var/lib/flowyml
+CMD ["flowyml", "schedule", "start"]
 ```
 
 ### Environment Config ⚙️
 
 Configure the scheduler via environment variables:
 
-- `flowyml_SCHEDULER_PERSIST`: "true"/"false"
-- `flowyml_SCHEDULER_DB_PATH`: Path to SQLite DB
-- `flowyml_SCHEDULER_DISTRIBUTED`: "true"/"false"
-- `flowyml_SCHEDULER_REDIS_URL`: Redis connection string
-- `flowyml_SCHEDULER_TIMEZONE`: Default timezone
+- `FLOWYML_SCHEDULER_PERSIST`: "true"/"false"
+- `FLOWYML_SCHEDULER_DB_PATH`: Path to SQLite DB
+- `FLOWYML_SCHEDULER_DISTRIBUTED`: "true"/"false"
+- `FLOWYML_SCHEDULER_REDIS_URL`: Redis connection string
+- `FLOWYML_SCHEDULER_TIMEZONE`: Default timezone
 
 ## API Reference 📚
 

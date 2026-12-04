@@ -7,6 +7,7 @@ import tempfile
 import shutil
 import os
 from pathlib import Path
+from unittest.mock import patch
 from click.testing import CliRunner
 from flowyml.cli.stack_cli import cli
 from flowyml.stacks.registry import get_registry
@@ -24,22 +25,25 @@ class TestCLIFeatures(unittest.TestCase):
         os.chdir(self.test_dir)
 
         # Reset global registries to force re-initialization in new CWD
-        from flowyml.stacks import registry
+        from flowyml.stacks import registry, plugins
         from flowyml.plugins.stack_config import StackManager
         from flowyml.plugins import config
-        from flowyml.stacks import plugins
 
-        registry._global_registry = None
-        StackManager.reset()
-        config._config = None  # Reset global config singleton
-        plugins._global_component_registry = None  # Reset global component registry singleton
+        for owner, attribute in (
+            (registry, "_global_registry"),
+            (plugins, "_global_component_registry"),
+            (StackManager, "_instance"),
+            (config, "_config"),
+        ):
+            isolated = patch.object(owner, attribute, None)
+            isolated.start()
+            self.addCleanup(isolated.stop)
         get_registry()  # This will create .flowyml directory in new CWD
 
     def tearDown(self):
         """Clean up."""
         os.chdir(self.original_cwd)
         shutil.rmtree(self.test_dir)
-        get_registry().clear()
 
     def test_init_command(self):
         """Test 'init' command creates flowyml.yaml."""

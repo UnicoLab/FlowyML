@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling>=1.26,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "flowyml-runtime"
+version = "2.2.1"
+description = "Shared command and local execution engine for FlowyML"
+readme = "README.md"
+requires-python = ">=3.10,<4.0"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{name = "FlowyML Team", email = "support@unicolab.ai"}]
+dependencies = []
+
+[project.scripts]
+flowyml = "flowyml_light.cli:main"
+flowy = "flowyml_light.cli:main"
+
+[project.urls]
+Repository = "https://github.com/UnicoLab/FlowyML"
+Documentation = "https://unicolab.github.io/FlowyML/latest/"
+
+[tool.hatch.build.targets.wheel]
+packages = ["flowyml", "flowyml_light"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/flowyml", "/flowyml_light", "/pyproject.toml", "/README.md", "/LICENSE"]

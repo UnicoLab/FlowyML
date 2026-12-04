@@ -69,6 +69,11 @@ site/
 
 # Local development
 .flowyml/
+.flowyml-light/
+light/.venv/
+light/dist/
+runtime/.venv/
+runtime/dist/
 *.db
 *.sqlite
 *.sqlite3

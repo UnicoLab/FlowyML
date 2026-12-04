@@ -284,6 +284,9 @@ class PipelineDisplay:
             cached: Whether step was cached
             error: Error message if failed
         """
+        if status in {"completed", "cached"}:
+            cached = cached or status == "cached"
+            status = "success"
         self.step_status[step_name] = status
         if duration is not None:
             self.step_durations[step_name] = duration
@@ -347,12 +350,13 @@ class PipelineDisplay:
                 self.progress.remove_task(task_id)
                 del self.progress_tasks[step_name]
 
-        elif status == "failed":
-            icon = "❌"
-            color = "red"
+        elif status in {"failed", "stopped", "skipped"}:
+            icon, color = {"failed": ("❌", "red"), "stopped": ("⏹", "yellow"), "skipped": ("⏭", "dim")}[status]
             text_obj = Text()
             text_obj.append(f"{icon} ", style=color)
             text_obj.append(step_name, style=f"bold {color}")
+            if status != "failed":
+                text_obj.append(f" ({status})", style=color)
             if error:
                 text_obj.append(f" - {error[:100]}", style="red dim")
             self.console.print(text_obj)
@@ -387,6 +391,8 @@ class PipelineDisplay:
         elif status == "failed":
             error_text = f" - {error}" if error else ""
             print(f"❌ {step_name}{error_text}")
+        elif status in {"stopped", "skipped"}:
+            print(f"⏸️ {step_name} ({status})")
         else:
             print(f"⏸️ {step_name}")
 
@@ -439,6 +445,8 @@ class PipelineDisplay:
         if result.success:
             status_text.append("✅ ", style="green")
             status_text.append("SUCCESS", style="bold green")
+        elif result.state == "stopped":
+            status_text.append("⏹ STOPPED", style="bold yellow")
         else:
             status_text.append("❌ ", style="red")
             status_text.append("FAILED", style="bold red")
@@ -488,7 +496,10 @@ class PipelineDisplay:
         step_table.add_column("Details")
 
         for step_name, step_result in result.step_results.items():
-            if step_result.success:
+            if step_result.skipped or step_result.stopped:
+                status = "[yellow]⏸[/yellow]"
+                details = step_result.status.capitalize()
+            elif step_result.success:
                 status = "[green]✅[/green]"
                 details = "[dim]Cached[/dim]" if step_result.cached else ""
             else:
@@ -559,8 +570,10 @@ class PipelineDisplay:
         """Show summary using simple text."""
         print()
         print("=" * 70)
-        status_icon = "✅" if result.success else "❌"
-        status_text = "SUCCESS" if result.success else "FAILED"
+        if result.state == "stopped":
+            status_icon, status_text = "⏹", "STOPPED"
+        else:
+            status_icon, status_text = ("✅", "SUCCESS") if result.success else ("❌", "FAILED")
         print(f"{status_icon} Pipeline {status_text}!")
         print("=" * 70)
         print()
@@ -581,8 +594,8 @@ class PipelineDisplay:
         print("Step Results:")
         print("-" * 70)
         for step_name, step_result in result.step_results.items():
-            icon = "✅" if step_result.success else "❌"
-            cached = " (cached)" if step_result.cached else ""
+            icon = {"stopped": "⏹", "skipped": "⏭", "failed": "❌"}.get(step_result.status, "✅")
+            cached = f" ({step_result.status})" if step_result.status in {"cached", "skipped", "stopped"} else ""
             duration = f" ({step_result.duration_seconds:.2f}s)" if step_result.duration_seconds else ""
             print(f"  {icon} {step_name}{cached}{duration}")
             if step_result.error:

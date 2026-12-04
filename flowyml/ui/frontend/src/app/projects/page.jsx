@@ -2,8 +2,9 @@ import React, { useState, useEffect } from 'react';
 import { useToast } from '../../contexts/ToastContext';
 import { fetchApi } from '../../utils/api';
 import { Link } from 'react-router-dom';
-import { Folder, Plus, Trash2, Activity, Database, Clock } from 'lucide-react';
+import { fetchProjectData, scopedPath } from '../../utils/projectData';
 import { formatDate } from '../../utils/date';
+import { Folder, Plus, Trash2, Activity, Database, Clock } from 'lucide-react';
 import { DataView } from '../../components/ui/DataView';
 import { Button } from '../../components/ui/Button';
 import { useProject } from '../../contexts/ProjectContext';
@@ -15,8 +16,7 @@ export function Projects() {
     const [showCreateModal, setShowCreateModal] = useState(false);
     const [newProjectName, setNewProjectName] = useState('');
     const [newProjectDesc, setNewProjectDesc] = useState('');
-    const [projectStats, setProjectStats] = useState({});
-    const { setSelectedProject } = useProject();
+    const { selectProject, refreshProjects } = useProject();
 
     useEffect(() => {
         fetchProjects();
@@ -26,29 +26,13 @@ export function Projects() {
         try {
             const response = await fetchApi('/api/projects/');
             const data = await response.json();
-            // setProjects(data); // This line will be replaced/modified
 
             // Fetch stats for each project
             const projectsList = Array.isArray(data) ? data : (data.projects || []);
             const projectsWithStats = await Promise.all(projectsList.map(async (project) => {
                 try {
-                    // Fetch runs for this project
-                    const runsRes = await fetchApi(`/api/runs/?project=${encodeURIComponent(project.name)}`);
-                    const runsData = await runsRes.json();
-
-                    // Fetch pipelines - we need to count unique pipelines from runs
-                    const pipelineNames = new Set((runsData.runs || []).map(r => r.pipeline_name));
-
-                    // Fetch artifacts for this project
-                    const artifactsRes = await fetchApi(`/api/assets/?project=${encodeURIComponent(project.name)}`);
-                    const artifactsData = await artifactsRes.json();
-
-                    return {
-                        ...project,
-                        runs: (runsData.runs || []).length,
-                        pipelines: pipelineNames.size,
-                        artifacts: (artifactsData.artifacts || []).length
-                    };
+                    const stats = await fetchProjectData(scopedPath('/api/stats/', project.name));
+                    return { ...project, runs: stats.runs, pipelines: stats.pipelines, artifacts: stats.artifacts };
                 } catch (err) {
                     console.error(`Failed to fetch stats for project ${project.name}:`, err);
                     return {
@@ -85,7 +69,7 @@ export function Projects() {
                 setShowCreateModal(false);
                 setNewProjectName('');
                 setNewProjectDesc('');
-                fetchProjects();
+                await Promise.all([fetchProjects(), refreshProjects()]);
             }
         } catch (error) {
             console.error('Failed to create project:', error);
@@ -97,12 +81,12 @@ export function Projects() {
         if (!confirm(`Are you sure you want to delete project "${name}"?`)) return;
 
         try {
-            const response = await fetchApi(`/api/projects/${name}`, {
+            const response = await fetchApi(`/api/projects/${encodeURIComponent(name)}`, {
                 method: 'DELETE'
             });
 
             if (response.ok) {
-                fetchProjects();
+                await Promise.all([fetchProjects(), refreshProjects()]);
             }
         } catch (error) {
             console.error('Failed to delete project:', error);
@@ -120,8 +104,9 @@ export function Projects() {
                         <Folder className="w-5 h-5 text-blue-500" />
                     </div>
                     <div>
-                        <div className="font-medium text-slate-900 dark:text-white">{project.name}</div>
-                        <div className="text-xs text-slate-500">Created {formatDate(project.created_at, 'MMM d, yyyy')}</div>
+                        <Link to={`/projects/${encodeURIComponent(project.name)}`} onClick={() => selectProject(project.name)}
+                            className="font-medium text-slate-900 dark:text-white">{project.name}</Link>
+                        <div className="text-xs text-slate-500">Created {formatDate(project.created_at)}</div>
                     </div>
                 </div>
             )
@@ -178,7 +163,7 @@ export function Projects() {
         return (
             <Link
                 to={`/projects/${encodeURIComponent(project.name)}`}
-                onClick={() => setSelectedProject(project.name)}
+                onClick={() => selectProject(project.name)}
                 className="block"
             >
                 <div className="bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 p-6 hover:border-blue-500/50 hover:shadow-md transition-all group cursor-pointer">
@@ -190,7 +175,7 @@ export function Projects() {
                             <div>
                                 <h3 className="font-bold text-lg text-slate-900 dark:text-white">{project.name}</h3>
                                 <p className="text-xs text-slate-500">
-                                    Created {formatDate(project.created_at, 'MMM d, yyyy')}
+                                    Created {formatDate(project.created_at)}
                                 </p>
                             </div>
                         </div>

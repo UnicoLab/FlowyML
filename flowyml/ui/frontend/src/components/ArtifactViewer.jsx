@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { fetchApi } from '../utils/api';
+import { assetApiPath } from '../utils/runPath';
 import { Light as SyntaxHighlighter } from 'react-syntax-highlighter';
 import json from 'react-syntax-highlighter/dist/esm/languages/hljs/json';
 import python from 'react-syntax-highlighter/dist/esm/languages/hljs/python';
@@ -22,90 +23,70 @@ SyntaxHighlighter.registerLanguage('json', json);
 SyntaxHighlighter.registerLanguage('python', python);
 
 export function ArtifactViewer({ artifact }) {
-    const [content, setContent] = useState(null);
-    const [contentType, setContentType] = useState(null);
-    const [loading, setLoading] = useState(false);
-    const [error, setError] = useState(null);
-
-    // Check if this is a Dataset artifact FIRST - before any async operations
-    // This ensures Dataset gets its own specialized viewer with histograms
-    const isDataset = artifact?.type?.toLowerCase() === 'dataset' ||
-        artifact?.asset_type?.toLowerCase() === 'dataset';
-
-    // Render Dataset viewer immediately if it's a dataset
-    // Don't wait for content fetch - dataset data is in properties
-    if (isDataset) {
+    if (!artifact) return null;
+    if ([artifact?.type, artifact?.asset_type].some(type => type?.toLowerCase() === 'dataset')) {
         return <DatasetViewer artifact={artifact} />;
     }
+    const url = artifact?.artifact_id && assetApiPath(artifact.artifact_id, artifact.project, '/content');
+    return <ArtifactContent key={url} artifact={artifact} url={url} />;
+}
+
+function ArtifactContent({ artifact, url }) {
+    const [content, setContent] = useState(null);
+    const [contentType, setContentType] = useState(null);
+    const [loading, setLoading] = useState(Boolean(url));
+    const [error, setError] = useState(null);
 
     useEffect(() => {
-        if (!artifact?.artifact_id) return;
-        fetchContent();
-    }, [artifact]);
-
-    const fetchContent = async () => {
-        setLoading(true);
-        setError(null);
-        try {
-            // First try to infer type from artifact metadata
-            let type = 'text';
-            if (artifact.path) {
-                const ext = artifact.path.split('.').pop().toLowerCase();
-                if (['png', 'jpg', 'jpeg', 'svg', 'gif'].includes(ext)) type = 'image';
-                else if (['json'].includes(ext)) type = 'json';
-                else if (['csv', 'tsv'].includes(ext)) type = 'table';
-            }
-
-            // If it's a value-based artifact (no file path), use the value directly if possible
-            if (!artifact.path && artifact.value) {
-                try {
-                    const parsed = JSON.parse(artifact.value);
-                    setContent(parsed);
-                    setContentType('json');
-                } catch {
-                    setContent(artifact.value);
-                    setContentType('text');
+        if (!url) return;
+        const controller = new AbortController();
+        let imageUrl;
+        async function load() {
+            setLoading(true);
+            setError(null);
+            try {
+                let text = artifact.value;
+                let mime = '';
+                const ext = artifact.path?.split('.').pop().toLowerCase();
+                if (artifact.path || text == null) {
+                    const response = await fetchApi(url, { signal: controller.signal });
+                    if (response.ok) {
+                        const blob = await response.blob();
+                        if (controller.signal.aborted) return;
+                        mime = blob.type;
+                        if (mime.startsWith('image/') || ['png', 'jpg', 'jpeg', 'svg', 'gif'].includes(ext)) {
+                            imageUrl = URL.createObjectURL(blob);
+                            setContent(imageUrl);
+                            setContentType('image');
+                            return;
+                        }
+                        text = await blob.text();
+                    } else if (text == null) {
+                        throw new Error('Artifact content is unavailable.');
+                    }
                 }
-                setLoading(false);
-                return;
-            }
-
-            // Fetch actual content from backend
-            const res = await fetchApi(`/api/assets/${artifact.artifact_id}/content`);
-            if (!res.ok) {
-                // If content fetch fails, fallback to 'value' preview if available
-                if (artifact.value) {
-                    setContent(artifact.value);
-                    setContentType('text');
-                } else {
-                    throw new Error('Failed to load artifact content');
+                if (controller.signal.aborted) return;
+                if (!artifact.path || mime.includes('json') || ext === 'json') {
+                    try {
+                        setContent(JSON.parse(text));
+                        setContentType('json');
+                        return;
+                    } catch { /* Show non-JSON values as text. */ }
                 }
-            } else {
-                const blob = await res.blob();
-                const mime = blob.type;
-
-                if (mime.startsWith('image/') || type === 'image') {
-                    const url = URL.createObjectURL(blob);
-                    setContent(url);
-                    setContentType('image');
-                } else if (mime.includes('json') || type === 'json') {
-                    const text = await blob.text();
-                    setContent(JSON.parse(text));
-                    setContentType('json');
-                } else {
-                    const text = await blob.text();
-                    setContent(text);
-                    setContentType('text');
-                }
+                setContent(text);
+                setContentType('text');
+            } catch {
+                if (!controller.signal.aborted) setError('Could not load full content. Showing metadata only.');
+            } finally {
+                if (!controller.signal.aborted) setLoading(false);
             }
-
-        } catch (err) {
-            console.error('Failed to load artifact:', err);
-            setError('Could not load full content. Showing metadata only.');
-        } finally {
-            setLoading(false);
         }
-    };
+        load();
+        return () => {
+            controller.abort();
+            if (imageUrl) URL.revokeObjectURL(imageUrl);
+        };
+    }, [url, artifact.path, artifact.value]);
 
     if (loading) {
         return (

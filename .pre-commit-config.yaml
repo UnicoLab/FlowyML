@@ -1,5 +1,5 @@
 default_language_version:
-  python: python3.12
+  python: python3
 
 default_stages: [pre-commit]
 default_install_hook_types: [pre-commit, commit-msg]
@@ -43,7 +43,7 @@ repos:
         args:
           - "--autofix"
           - "--indent=2"
-        exclude: ^(flowyml/ui/frontend/(dist/|package-lock\.json)|.*\.ipynb)$
+        exclude: (^flowyml/ui/frontend/dist/|(^|/)package-lock\.json$|\.ipynb$)
   - repo: local
     hooks:
       - id: validate-commit-msg

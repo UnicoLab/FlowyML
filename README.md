@@ -128,13 +128,21 @@ lineage = catalog.get_lineage(model_id)  # Full parent→child graph
 
 ## 📦 Installation
 
-```bash
-# Install core
-pip install flowyml
+| What you want to run | Release install |
+| --- | --- |
+| Basic SDK with tracking, artifact storage, CLI, and Studio (default) | `python -m pip install flowyml` |
+| Light for local Python pipelines, named artifacts, retries, and caching | `python -m pip install flowyml-light` |
+| Light with the interactive terminal inspector | `python -m pip install "flowyml-light[tui]"` |
+| Basic plus a framework or provider | `python -m pip install "flowyml[pytorch]"` or `python -m pip install "flowyml[tensorflow,azure]"` |
+| Basic with all supported integration extras | `python -m pip install "flowyml[all]"` |
 
-# Install with everything (recommended)
-pip install "flowyml[all]"
-```
+With Light, `Pipeline("training", auto_discover=True, context=Context(epochs=5))` builds the DAG from visible decorated steps. Artifact names wire steps together and matching configuration parameters come from context.
+
+Both installs use `flowyml inspect`, `flowyml run`, and `python -m flowyml`. A local job keeps its imports, command line, and cache when you add Basic. The explicit `flowyml[basic]` spelling is equivalent to plain `flowyml`. [Run and upgrade a local job](light/README.md)
+
+If you already use an older all-in-one FlowyML release, follow the [one-time upgrade instructions](docs/INSTALLATION.md#upgrading-an-older-all-in-one-install).
+
+From this checkout, install Basic with `poetry install --only main` or `python -m pip install ./runtime .`. For standalone Light, use `python -m pip install ./runtime ./light`.
 
 ---
 
@@ -161,7 +169,30 @@ fml-notebook dev  # 🔥 Launch with hot-reload
 
 ---
 
+## Visual Studio Code
+
+FlowyML Studio opens a live dependency graph beside FlowyML Python files and notebooks in VS Code. The preview follows edits, flags broken connections in the editor, and links steps to their source for breakpoint debugging. Select an execution in **Recent Runs** to inspect its metrics and artifacts, watch recorded step statuses on the DAG, and follow logs for one step or the whole job. Install the extension from a FlowyML release that includes Studio with the matching SDK command.
+
+```bash
+flowyml vscode install
+```
+
+For a local build, choose **Extensions → … → Install from VSIX** and select `flowyml-studio.vsix`. [Extension guide and build instructions](extensions/vscode/README.md)
+
 ## 📚 Documentation
+
+### Give a coding agent the FlowyML skill
+
+Copy the entire [flowyml skill folder](.agents/skills/flowyml/) into another project, or give it to a file-reading agent and ask it to open the [skill instructions](.agents/skills/flowyml/SKILL.md). The folder includes runnable flat and dynamic pipelines, a worker image and an installable Azure ML component.
+
+| Project skill location | Clients |
+| --- | --- |
+| `.agents/skills/flowyml/` | [Codex](https://developers.openai.com/codex/skills), [GitHub Copilot](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-skills), [Gemini CLI](https://geminicli.com/docs/cli/skills/) and [Antigravity](https://antigravity.google/docs/skills) |
+| `.claude/skills/flowyml/` | [Claude Code](https://code.claude.com/docs/en/skills) |
+
+Try asking “Use the FlowyML skill to build a flat training pipeline with a configurable holdout. Store the evaluation report in MLflow and verify that a second Docker worker can read the training artifacts.”
+
+### Framework guides
 
 Visit **[FlowyML Docs](https://unicolab.github.io/FlowyML/latest/)** for the full guide:
 

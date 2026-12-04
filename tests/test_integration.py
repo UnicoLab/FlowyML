@@ -275,7 +275,9 @@ class TestFeatureIntegration(unittest.TestCase):
         versioned.save_version()
 
         # Create scheduler
-        scheduler = PipelineScheduler()
+        from flowyml.core.scheduler_config import SchedulerConfig
+
+        scheduler = PipelineScheduler(SchedulerConfig(db_path=str(Path(self.test_dir) / "scheduler.db")))
         scheduler.schedule_interval(
             name="test_schedule",
             pipeline_func=lambda: versioned.run(),

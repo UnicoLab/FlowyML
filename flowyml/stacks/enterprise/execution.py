@@ -78,6 +78,42 @@ class RunHandle(BaseModel):
         description="Backend-specific metadata.",
     )
 
+    def record_submission(self, context: ExecutionContext) -> RunHandle:
+        """Link a successfully submitted enterprise job to its local FlowyML run."""
+        from datetime import datetime, timezone
+        from flowyml.core.project import ProjectManager
+        from flowyml.ui.backend.dependencies import get_store
+
+        try:
+            project = ProjectManager().get_project(context.project_name)
+            store = project.metadata_store if project else get_store()
+            existing = store.load_run(context.run_id) or {}
+            store.save_run(
+                context.run_id,
+                {
+                    **existing,
+                    **self.metadata,
+                    "run_id": context.run_id,
+                    "remote_job_id": self.run_id,
+                    "remote_platform": self.backend_name,
+                    "stack_name": getattr(context.stack, "name", None),
+                    "environment": getattr(context, "environment", None),
+                    "is_remote": True,
+                    "pipeline_name": context.pipeline_name,
+                    "project": context.project_name,
+                    "start_time": existing.get("start_time") or datetime.now(timezone.utc).isoformat(),
+                    "status": "submitted",
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "Remote job %s was submitted. Could not record local run %s: %s",
+                self.run_id,
+                context.run_id,
+                exc,
+            )
+        return self
+
 
 class ExecutionContext(BaseModel):
     """Complete execution context for a pipeline run.

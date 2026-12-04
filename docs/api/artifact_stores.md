@@ -17,6 +17,16 @@ Artifact Stores manage the storage and retrieval of step outputs.
 
 ## Local Artifact Store
 
+After a local pipeline run, each successful step exposes its saved outputs by their declared names. A fresh artifact store can reload the same values through their URIs. Cache hits receive URIs for the current run.
+
+```python
+result = pipeline.run()
+step_result = result.step_results["prepare"]
+frame = pipeline.stack.artifact_store.load(step_result.artifact_uris["data/raw.v1"])
+```
+
+`step_result.artifact_uri` reloads the step's complete return value. For steps with multiple outputs, `artifact_uris` lets callers load a single value independently. The run's asset records include the same named paths. The dashboard downloads each local framework bundle as a ZIP with its payload and metadata.
+
 ::: flowyml.storage.artifacts.LocalArtifactStore
     options:
         show_root_heading: false

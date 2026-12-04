@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useParams } from 'react-router-dom';
-import { fetchApi } from '../../../utils/api';
+import { fetchProjectData, scopedPath } from '../../../utils/projectData';
+import { useProject } from '../../../contexts/ProjectContext';
 import {
     LayoutDashboard,
     GitBranch,
@@ -28,62 +29,39 @@ import { motion, AnimatePresence } from 'framer-motion';
 
 export function ProjectDetails() {
     const { projectId } = useParams();
+    const { selectProject } = useProject();
+    useEffect(() => { selectProject(projectId); }, [projectId, selectProject]);
+    return <ProjectOverview key={projectId} projectId={projectId} />;
+}
+
+function ProjectOverview({ projectId }) {
+    const [revision, setRevision] = useState(0);
     const [project, setProject] = useState(null);
     const [stats, setStats] = useState(null);
     const [loading, setLoading] = useState(true);
+    const [error, setError] = useState(null);
     const [activeView, setActiveView] = useState('overview');
     const [selectedAsset, setSelectedAsset] = useState(null);
 
     useEffect(() => {
-        const fetchProjectDetails = async () => {
-            try {
-                const response = await fetchApi(`/api/projects/${projectId}`);
-                const projectData = await response.json();
+        const controller = new AbortController();
+        Promise.all([
+            fetchProjectData(`/api/projects/${encodeURIComponent(projectId)}`, controller.signal),
+            fetchProjectData(scopedPath('/api/assets/stats', projectId), controller.signal)
+        ]).then(([data, inventory]) => {
+            const counts = data.stats;
+            if (controller.signal.aborted) return;
+            setProject(data);
+            setStats({
+                ...counts, experiments: counts.total_experiments,
+                models: inventory.by_type?.Model || 0, total_storage_bytes: inventory.total_storage_bytes
+            });
+        }).catch(err => { if (!controller.signal.aborted) setError(err.message); })
+            .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+        return () => controller.abort();
+    }, [projectId, revision]);
 
-                // Ensure pipelines is an array
-                if (projectData.pipelines && !Array.isArray(projectData.pipelines)) {
-                    projectData.pipelines = [];
-                }
-                setProject(projectData);
-
-                // Fetch stats
-                const [runsRes, artifactsRes, experimentsRes] = await Promise.all([
-                    fetchApi(`/api/runs/?project=${projectId}&limit=1000`),
-                    fetchApi(`/api/assets/?project=${projectId}&limit=1000`),
-                    fetchApi(`/api/experiments/?project=${projectId}`)
-                ]);
-
-                const runsData = await runsRes.json();
-                const artifactsData = await artifactsRes.json();
-                const experimentsData = await experimentsRes.json();
-
-                const runs = Array.isArray(runsData?.runs) ? runsData.runs : [];
-                const artifacts = Array.isArray(artifactsData?.assets) ? artifactsData.assets : [];
-                const experiments = Array.isArray(experimentsData?.experiments) ? experimentsData.experiments : [];
-
-                const pipelineNames = new Set(runs.map(r => r.pipeline_name).filter(Boolean));
-                const models = artifacts.filter(a => a.type === 'Model');
-
-                setStats({
-                    runs: runs.length,
-                    pipelines: pipelineNames.size,
-                    artifacts: artifacts.length,
-                    models: models.length,
-                    experiments: experiments.length,
-                    total_storage_bytes: artifacts.reduce((acc, curr) => acc + (curr.size_bytes || 0), 0)
-                });
-
-            } catch (error) {
-                console.error('Failed to fetch project details:', error);
-            } finally {
-                setLoading(false);
-            }
-        };
-
-        if (projectId) {
-            fetchProjectDetails();
-        }
-    }, [projectId]);
+    if (error) return <p role="alert" className="p-6 text-red-600">{error}</p>;
 
     const handleAssetSelect = (asset) => {
         setSelectedAsset(asset);
@@ -94,6 +72,8 @@ export function ProjectDetails() {
         if (selectedAsset) {
             return (
                 <AssetDetailsPanel
+                    key={selectedAsset.artifact_id}
+                    onProjectUpdate={() => { setSelectedAsset(null); setRevision(value => value + 1); }}
                     asset={selectedAsset}
                     onClose={() => setSelectedAsset(null)}
                 />
@@ -253,7 +233,7 @@ export function ProjectDetails() {
                                     <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Project Assets</h3>
                                 </div>
                                 <div className="flex-1 overflow-y-auto p-2">
-                                    <AssetTreeHierarchy
+                                    <AssetTreeHierarchy key={revision}
                                         projectId={projectId}
                                         onAssetSelect={handleAssetSelect}
                                         compact={true}

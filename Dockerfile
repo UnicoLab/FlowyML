@@ -27,24 +27,27 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Poetry (pinned version for reproducible builds)
-ENV POETRY_VERSION=1.8.4
+ENV POETRY_VERSION=2.1.2
 RUN curl -sSL https://install.python-poetry.org | python3 - --version ${POETRY_VERSION}
 ENV PATH="/root/.local/bin:$PATH"
 
 # Copy configuration
 COPY pyproject.toml poetry.lock ./
+COPY runtime/pyproject.toml runtime/README.md runtime/LICENSE ./runtime/
+COPY light/pyproject.toml light/README.md light/LICENSE ./light/
 
 # Install dependencies (--without dev excludes test/lint deps)
 RUN poetry config virtualenvs.create false \
-    && poetry install --no-interaction --no-ansi --no-root --without dev \
+    && poetry install --only main --no-root --no-directory --no-interaction --no-ansi \
     && pip install --no-cache-dir uvicorn[standard] python-multipart
 
 # Copy Backend Code
 COPY flowyml ./flowyml
-COPY README.md ./
+COPY runtime ./runtime
+COPY README.md LICENSE alembic.ini ./
 
 # Install the package itself
-RUN poetry install --no-interaction --no-ansi --only-root
+RUN poetry install --only main --no-interaction --no-ansi
 
 # Copy Frontend Build Artifacts (from Stage 1)
 # File structure: /app/flowyml/ui/backend/main.py → serves /app/flowyml/ui/frontend/dist/

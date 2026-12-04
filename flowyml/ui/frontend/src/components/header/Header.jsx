@@ -20,7 +20,7 @@ export function Header({ isMobile = false, onMenuClick }) {
         : [];
 
     return (
-        <header className="bg-white dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 px-3 md:px-6 py-3 md:py-4 flex items-center justify-between shadow-sm z-10 gap-2 min-h-[57px]">
+        <header className="bg-white dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 px-3 md:px-6 py-3 md:py-4 flex items-center justify-between shadow-sm relative z-20 gap-2 min-h-[57px]">
             <div className="flex items-center gap-2 md:gap-4 flex-1 min-w-0">
                 {/* Mobile hamburger menu */}
                 {isMobile && (
@@ -123,9 +123,7 @@ export function Header({ isMobile = false, onMenuClick }) {
                     </div>
                 )}
 
-                <div className="hidden md:block">
-                    <ProjectSelector />
-                </div>
+                <ProjectSelector />
 
                 <div className="h-6 w-px bg-slate-200 dark:bg-slate-700 hidden md:block" />
 

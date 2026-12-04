@@ -165,18 +165,21 @@ class UIServerManager:
         """Check if UI server is running."""
         return is_ui_running(self._host, self._port)
 
-    def get_run_url(self, run_id: str) -> str | None:
+    def get_run_url(self, run_id: str, *, project: str | None = None) -> str | None:
         """Get URL to view a specific pipeline run.
 
         Args:
             run_id: ID of the pipeline run
+            project: Owning project, or an empty string for an unassigned run
 
         Returns:
             URL string if server is running, None otherwise
         """
         base_url = self.get_url()
         if base_url:
-            return f"{base_url}/runs/{run_id}"
+            from flowyml.ui.utils import build_run_url
+
+            return build_run_url(base_url, run_id, project)
         return None
 
     def get_pipeline_url(self, pipeline_name: str) -> str | None:

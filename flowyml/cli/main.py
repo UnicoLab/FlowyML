@@ -3,6 +3,8 @@
 import os
 import rich_click as click
 from flowyml import __version__
+from flowyml_light._commands import COMMAND_GROUPS
+from flowyml.cli.vscode import vscode_cli
 from flowyml.cli.rich_utils import recho
 from pathlib import Path
 from flowyml.utils.config import get_config
@@ -34,38 +36,13 @@ click.rich_click.MAX_WIDTH = 100
 click.rich_click.SHOW_METAVARS_COLUMN = True
 click.rich_click.APPEND_METAVARS_HELP = False
 click.rich_click.COMMAND_GROUPS = {
-    "flowyml": [
-        {
-            "name": "🚀 Quick Start",
-            "commands": ["go", "stop", "status", "info", "tui"],
-        },
-        {
-            "name": "⚡ Pipeline Execution",
-            "commands": ["run", "init", "logs"],
-        },
-        {
-            "name": "📊 Data & Tracking",
-            "commands": ["experiment", "models", "eval"],
-        },
-        {
-            "name": "🔧 Infrastructure",
-            "commands": ["stack", "docker", "config", "cache", "db", "schedule"],
-        },
-        {
-            "name": "🚢 Serving & Deployment",
-            "commands": ["deploy", "serve", "deployment"],
-        },
-        {
-            "name": "🌐 Services",
-            "commands": ["ui", "zenml", "plugin"],
-        },
-    ],
+    "flowyml": [{"name": name, "commands": list(commands)} for name, commands in COMMAND_GROUPS],
 }
 click.rich_click.OPTION_GROUPS = {
     "flowyml run": [
         {
             "name": "Execution Options",
-            "options": ["--stack", "--context", "--debug", "--retry"],
+            "options": ["--stack", "--context", "--debug", "--retry", "--follow", "--timeout"],
         },
     ],
     "flowyml go": [
@@ -123,47 +100,76 @@ def init(name: str, template: str, directory: str) -> None:
 
 @cli.command()
 @click.argument("pipeline_name")
-@click.option("--stack", default="local", help="Stack to use (name, URI, or 'local')")
+@click.option("--stack", help="Stack to use (name, URI, or 'local'). Defaults to the project's stack.")
 @click.option("--env", "env_name", default=None, help="Environment from flowyml.yaml (e.g. 'dev', 'staging', 'prod')")
 @click.option("--dry-run", "dry_run", is_flag=True, help="Validate without executing (resolve stack, check policies)")
 @click.option("--context", "-c", multiple=True, help="Context parameters (key=value)")
 @click.option("--debug", is_flag=True, help="Enable debug mode")
 @click.option("--retry", type=int, help="Number of retries for the pipeline")
+@click.option("--follow", "-f", is_flag=True, help="Stream remote logs and sync outputs before exiting")
+@click.option(
+    "--timeout",
+    type=click.IntRange(min=1),
+    metavar="SECONDS",
+    help="Limit local polling after submission with --follow",
+)
 def run(
     pipeline_name: str,
-    stack: str,
+    stack: str | None,
     env_name: str | None,
     dry_run: bool,
     context: tuple,
     debug: bool,
     retry: int | None,
+    follow: bool,
+    timeout: int | None,
 ) -> None:
     r"""Run a pipeline.
 
     Examples:
         \b
-        flowyml run my_pipeline                        # Default local stack
+        flowyml run my_pipeline                        # Project default
         flowyml run my_pipeline --stack aml_cpu_small   # Named enterprise stack
+        flowyml run my_pipeline --stack azure-training --follow
         flowyml run my_pipeline --env prod              # From project config
         flowyml run my_pipeline --dry-run               # Validate only
     """
+    execute_run_command(pipeline_name, stack, env_name, dry_run, context, debug, retry, follow, timeout)
+
+
+def execute_run_command(
+    pipeline_name,
+    stack,
+    env_name,
+    dry_run,
+    context,
+    debug,
+    retry,
+    follow,
+    timeout,
+    **kwargs,
+):
     from flowyml.cli.run import run_pipeline
     from flowyml.core.retry_policy import OrchestratorRetryPolicy
+
+    if timeout is not None and not follow:
+        raise click.UsageError("--timeout requires --follow")
 
     # Parse context parameters
     ctx_params = {}
     for param in context:
-        key, value = param.split("=", 1)
+        key, separator, value = param.partition("=")
+        if not separator or not key.strip():
+            raise click.BadParameter("Use KEY=VALUE with a nonempty key.", param_hint="--context")
         ctx_params[key] = value
 
     if dry_run:
-        recho(f"🔍 Dry run: pipeline '{pipeline_name}' on stack '{stack}'...")
+        recho(f"🔍 Dry run: pipeline '{pipeline_name}' on stack '{stack or 'project default'}'...")
     else:
-        recho(f"Running pipeline '{pipeline_name}' on stack '{stack}'...")
+        recho(f"Running pipeline '{pipeline_name}' on stack '{stack or 'project default'}'...")
     if env_name:
         recho(f"  Environment: {env_name}")
 
-    kwargs = {}
     if retry:
         kwargs["retry_policy"] = OrchestratorRetryPolicy(max_attempts=retry)
         recho(f"  Retry policy enabled: max_attempts={retry}")
@@ -175,7 +181,7 @@ def run(
     try:
         result = run_pipeline(
             pipeline_name,
-            stack=stack if stack != "local" else None,
+            stack=stack,
             env=env_name,
             dry_run=dry_run,
             context_params=ctx_params,
@@ -184,13 +190,42 @@ def run(
         )
         if dry_run:
             recho("[green]✓ Dry run validation passed.")
+        elif result.get("status") in {"failed", "cancelled", "stopped"}:
+            raise click.ClickException(result.get("error") or f"Run {result['run_id']} {result['status']}")
+        elif result.get("status") == "submitted":
+            recho("[green]✓ Pipeline submitted")
+            run_id = result["run_id"]
+            recho(f"  Run ID: {run_id}")
+            if follow:
+                from flowyml.cli.monitoring import RunMonitor, follow_submission
+
+                follow_submission(
+                    RunMonitor(
+                        run_id,
+                        timeout,
+                        remote_job_id=result.get("remote_job_id"),
+                        run_file_id=result.get("run_file_id"),
+                    ),
+                )
         else:
             recho("[green]✓Pipeline completed successfully")
             recho(f"  Run ID: {result.get('run_id', 'N/A')}")
             recho(f"  Duration: {result.get('duration', 'N/A')}")
+    except click.ClickException:
+        raise
     except Exception as e:
         recho(f"[red]✗Pipeline failed: {e}", err=True)
         raise click.Abort()
+
+
+@cli.command("inspect")
+@click.argument("pipeline")
+def inspect_pipeline(pipeline: str):
+    """Show the graph for a project pipeline, Python file or module export."""
+    from flowyml_light.cli import main
+
+    if status := main(["inspect", pipeline]):
+        raise click.exceptions.Exit(status)
 
 
 @cli.command("step-runner")
@@ -203,6 +238,7 @@ def run(
 @click.option("--steps", "step_names", envvar="FLOWYML_STEP_NAMES", help="Comma-separated step names to execute")
 @click.option("--run-id", envvar="FLOWYML_RUN_ID", help="Run identifier for artifact namespacing")
 @click.option("--group", "group_name", envvar="FLOWYML_EXECUTION_GROUP", default="", help="Execution group name")
+@click.option("--input-dir", "input_dirs", multiple=True, help="Artifact directory from an upstream job")
 @click.option(
     "--artifact-dir",
     envvar="FLOWYML_ARTIFACT_DIR",
@@ -215,6 +251,7 @@ def step_runner_cmd(
     run_id: str | None,
     group_name: str,
     artifact_dir: str | None,
+    input_dirs: tuple[str, ...],
 ) -> None:
     r"""Run specific pipeline steps (used by remote containers).
 
@@ -332,6 +369,7 @@ def step_runner_cmd(
             run_id=run_id,
             group_name=group_name,
             artifact_dir=artifact_dir,
+            input_dirs=input_dirs,
         )
         results = runner.run()
         recho(f"[green]✓ {len(results)} steps completed successfully")
@@ -350,91 +388,79 @@ def schedule() -> None:
 @click.argument("pipeline_name")
 @click.argument("schedule_type", type=click.Choice(["cron", "interval", "daily", "hourly"]))
 @click.argument("value")
-@click.option("--stack", default="local", help="Stack to use for execution")
-def create_schedule(pipeline_name: str, schedule_type: str, value: str, stack: str) -> None:
-    """Create a new schedule for a pipeline.
-
-    VALUE format depends on SCHEDULE_TYPE:
-    - cron: "*/5 * * * *"
-    - interval: seconds (e.g. 60)
-    - daily: "HH:MM" (e.g. 14:30)
-    - hourly: minute (e.g. 30)
-    """
+@click.option("--stack", default="local", help="Execution stack to use for each occurrence")
+@click.option("--timezone", default=None, help="IANA timezone for the schedule")
+def create_schedule(pipeline_name: str, schedule_type: str, value: str, stack: str, timezone: str | None) -> None:
+    """Schedule an executable pipeline using cron, seconds, HH:MM, or a minute of the hour."""
+    from flowyml.core.schedule_target import ScheduledPipeline
     from flowyml.core.scheduler import PipelineScheduler
-    from flowyml.cli.run import run_pipeline
-
-    # We need a callable for the scheduler.
-    # Since CLI is stateless, we wrap the run_pipeline command.
-    # Note: In a real distributed system, this would submit to a scheduler service.
-    # Here we are just registering it in the local scheduler DB.
-
-    # For now, we'll just use the scheduler API to register the definition
-    scheduler = PipelineScheduler()
-
-    # Define a wrapper that runs the pipeline via CLI logic
-    def job_func():
-        run_pipeline(pipeline_name, stack=stack if stack != "local" else None)
 
     try:
-        if schedule_type == "cron":
-            scheduler.schedule_cron(pipeline_name, job_func, value)
-        elif schedule_type == "interval":
-            scheduler.schedule_interval(pipeline_name, job_func, seconds=int(value))
-        elif schedule_type == "daily":
-            if ":" in value:
-                h, m = map(int, value.split(":"))
-                scheduler.schedule_daily(pipeline_name, job_func, hour=h, minute=m)
-            else:
-                raise ValueError("Daily value must be HH:MM")
-        elif schedule_type == "hourly":
-            scheduler.schedule_hourly(pipeline_name, job_func, minute=int(value))
-
-        recho(f"[green]✓Schedule created for '{pipeline_name}' ({schedule_type}={value})")
-        recho("  Note: Ensure the scheduler service is running to execute this schedule.")
-    except Exception as e:
-        recho(f"[red]✗Error creating schedule: {e}", err=True)
+        target = ScheduledPipeline.resolve(pipeline_name, stack=stack)
+        scheduler = PipelineScheduler()
+        if not scheduler.config.persist_schedules:
+            raise ValueError("CLI schedules require persistence. Enable FLOWYML_SCHEDULER_PERSIST.")
+        scheduler.register(pipeline_name, target, schedule_type, value, timezone)
+    except (OSError, ValueError, ImportError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    recho(f"[green]Schedule created for '{pipeline_name}' ({schedule_type}={value})")
+    recho("Run flowyml schedule start or the dashboard to execute saved schedules.")
 
 
 @schedule.command("list")
 def list_schedules() -> None:
-    """List all active schedules."""
+    """List saved schedules, including paused and process-local callbacks."""
+    from flowyml.core.scheduler import PipelineScheduler
+
+    jobs = PipelineScheduler().list_schedules()
+    if not jobs:
+        recho("No schedules found.")
+    for job in jobs:
+        state = "enabled" if job.enabled else "paused"
+        if job.pipeline_func is None:
+            state += ", requires registering callback"
+        recho(f"{job.pipeline_name} ({job.schedule_type}: {job.schedule_value}, {state})")
+        recho(f"  Next run: {job.next_run}")
+
+
+def _schedule_enabled(name: str, enabled: bool) -> None:
     from flowyml.core.scheduler import PipelineScheduler
 
     scheduler = PipelineScheduler()
-    jobs = scheduler.list_schedules()
+    try:
+        (scheduler.enable if enabled else scheduler.disable)(name)
+    except KeyError as exc:
+        raise click.ClickException(f"Unknown schedule '{name}'") from exc
+    recho(f"Schedule '{name}' {'resumed' if enabled else 'paused'}")
 
-    if not jobs:
-        recho("No active schedules found.")
-        return
 
-    recho(f"Found {len(jobs)} schedules:\n")
-    for job in jobs:
-        recho(f"  {job.pipeline_name} ({job.schedule_type}: {job.schedule_value})")
-        recho(f"    Next run: {job.next_run}")
-        recho()
+@schedule.command("pause")
+@click.argument("name")
+def pause_schedule(name: str) -> None:
+    """Pause future launches of a schedule."""
+    _schedule_enabled(name, False)
+
+
+@schedule.command("resume")
+@click.argument("name")
+def resume_schedule(name: str) -> None:
+    """Resume a schedule at its next future occurrence."""
+    _schedule_enabled(name, True)
 
 
 @schedule.command("start")
 def start_scheduler() -> None:
-    """Start the scheduler service (blocking)."""
+    """Execute saved schedules until the service is stopped."""
     from flowyml.core.scheduler import PipelineScheduler
 
-    recho("[bold cyan]🚀 Starting Scheduler Service...")
     scheduler = PipelineScheduler()
-
+    recho("Scheduler running. Press Ctrl+C to stop.")
     try:
-        # In a real app, this would load definitions from DB and register them
-        # For now, it just runs the scheduler loop for existing in-memory jobs
-        # (which might be empty if we restarted).
-        # To make this persistent, we'd need to serialize job definitions to DB.
-        # The current Scheduler implementation supports SQLite persistence for job state,
-        # but we need to re-register jobs on startup.
-
-        recho("  Scheduler running. Press Ctrl+C to stop.")
         scheduler.start(blocking=True)
     except KeyboardInterrupt:
+        recho("Scheduler stopped.")
+    finally:
         scheduler.stop()
-        recho("\n🛑 Scheduler stopped.")
 
 
 @cli.group()
@@ -523,15 +549,16 @@ def experiment() -> None:
 
 
 @experiment.command("list")
-@click.option("--limit", default=10, help="Number of experiments to show")
+@click.option("--limit", type=click.IntRange(min=0), default=10, help="Number of experiments to show")
 @click.option("--pipeline", help="Filter by pipeline name")
-def list_experiments(limit: int, pipeline: str) -> None:
+@click.option("--project", help="Project owning the experiment")
+def list_experiments(limit: int, pipeline: str | None, project: str | None) -> None:
     """List experiments."""
     from flowyml.cli.experiment import list_experiments_cmd
     from flowyml.cli.rich_utils import get_console, RICH_AVAILABLE
 
     try:
-        experiments = list_experiments_cmd(limit, pipeline)
+        experiments = list_experiments_cmd(limit, pipeline, project)
         console = get_console()
 
         if RICH_AVAILABLE and console:
@@ -552,35 +579,35 @@ def list_experiments(limit: int, pipeline: str) -> None:
                 table.add_row(
                     exp.get("name", "—"),
                     str(exp.get("num_runs", exp.get("run_count", 0))),
-                    exp.get("project", "—"),
-                    (exp.get("created_at") or "—")[:19],
+                    exp.get("project") or "—",
+                    str(exp.get("created_at") or "—")[:19],
                 )
             console.print(table)
         else:
             recho(f"Found {len(experiments)} experiments:\n")
             for exp in experiments:
                 recho(f"  {exp['name']}")
-                recho(f"    Runs: {exp.get('num_runs', 0)}")
+                recho(f"    Runs: {exp.get('num_runs', exp.get('run_count', 0))}")
                 recho(f"    Created: {exp.get('created_at', 'N/A')}")
                 recho()
-    except Exception as e:
-        recho(f"[red]✗Error listing experiments: {e}", err=True)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @experiment.command()
 @click.argument("run_ids", nargs=-1, required=True)
-def compare(run_ids: tuple) -> None:
-    """Compare multiple experiment runs."""
+@click.option("--project", "projects", multiple=True, help="One project for all runs, or one per run ID in order")
+def compare(run_ids: tuple, projects: tuple) -> None:
+    """Compare metrics, parameters and durations of experiment runs."""
     from flowyml.cli.experiment import compare_runs
-
-    recho(f"Comparing {len(run_ids)} runs...")
+    from flowyml.storage.run_stores import AmbiguousRunError
 
     try:
-        comparison = compare_runs(list(run_ids))
-        recho("\nComparison Results:")
-        recho(comparison)
-    except Exception as e:
-        recho(f"[red]✗Error comparing runs: {e}", err=True)
+        click.echo(compare_runs(list(run_ids), projects))
+    except AmbiguousRunError as exc:
+        raise click.ClickException(f"{exc} Use --project NAME.") from exc
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @cli.group()
@@ -658,6 +685,17 @@ def db() -> None:
     pass
 
 
+def _migration_config():
+    from alembic.config import Config
+
+    package = Path(__file__).resolve().parents[1]
+    scripts = package / "migrations"
+    output = click.get_text_stream("stdout")
+    config = Config(stdout=output, output_buffer=output)
+    config.set_main_option("script_location", str(scripts).replace("%", "%%"))
+    return config
+
+
 @db.command("migrate")
 @click.option("--revision", default="head", help="Target revision (default: head)")
 @click.option("--sql", is_flag=True, help="Generate SQL instead of running migration")
@@ -671,31 +709,17 @@ def migrate(revision: str, sql: bool) -> None:
         flowyml db migrate --revision 001_initial
         flowyml db migrate --sql        # Print SQL without executing
     """
-    import os
-
-    db_url = os.getenv("FLOWYML_DATABASE_URL", "sqlite:///flowyml.db")
-    recho("🔄 Running database migrations...")
-    recho(f"   Database: {db_url[:50]}...")
+    from alembic import command
 
     try:
-        from alembic.config import Config
-        from alembic import command
-
-        # Get alembic.ini path (project root)
-        alembic_cfg = Config("alembic.ini")
-        alembic_cfg.set_main_option("sqlalchemy.url", db_url)
-
-        if sql:
-            command.upgrade(alembic_cfg, revision, sql=True)
-        else:
-            command.upgrade(alembic_cfg, revision)
-            recho(f"[green]✅Migrations applied successfully to revision: {revision}")
-    except Exception as e:
-        recho(f"[red]❌Migration failed: {e}", err=True)
-        raise click.Abort()
+        command.upgrade(_migration_config(), revision, sql=sql)
+    except Exception as exc:
+        raise click.ClickException(f"Migration failed: {exc}") from exc
+    if not sql:
+        click.echo(f"Applied migrations through {revision}.")
 
 
-@db.command("downgrade")
+@db.command("downgrade", context_settings={"ignore_unknown_options": True})
 @click.argument("revision", default="-1")
 def downgrade(revision: str) -> None:
     """Downgrade database schema.
@@ -704,57 +728,35 @@ def downgrade(revision: str) -> None:
         flowyml db downgrade -1         # Downgrade one revision
         flowyml db downgrade base       # Downgrade to empty database
     """
-    import os
-
-    db_url = os.getenv("FLOWYML_DATABASE_URL", "sqlite:///flowyml.db")
-    recho("🔄 Downgrading database...")
+    from alembic import command
 
     try:
-        from alembic.config import Config
-        from alembic import command
-
-        alembic_cfg = Config("alembic.ini")
-        alembic_cfg.set_main_option("sqlalchemy.url", db_url)
-
-        command.downgrade(alembic_cfg, revision)
-        recho(f"[green]✅Downgraded to revision: {revision}")
-    except Exception as e:
-        recho(f"[red]❌Downgrade failed: {e}", err=True)
-        raise click.Abort()
+        command.downgrade(_migration_config(), revision)
+    except Exception as exc:
+        raise click.ClickException(f"Downgrade failed: {exc}") from exc
+    click.echo(f"Downgraded to {revision}.")
 
 
 @db.command("current")
 def current() -> None:
     """Show current database revision."""
-    import os
-
-    db_url = os.getenv("FLOWYML_DATABASE_URL", "sqlite:///flowyml.db")
+    from alembic import command
 
     try:
-        from alembic.config import Config
-        from alembic import command
-
-        alembic_cfg = Config("alembic.ini")
-        alembic_cfg.set_main_option("sqlalchemy.url", db_url)
-
-        recho("Current database revision:")
-        command.current(alembic_cfg, verbose=True)
-    except Exception as e:
-        recho(f"[red]❌Failed to get current revision: {e}", err=True)
+        command.current(_migration_config())
+    except Exception as exc:
+        raise click.ClickException(f"Failed to read the current revision: {exc}") from exc
 
 
 @db.command("history")
 def history() -> None:
     """Show migration history."""
-    try:
-        from alembic.config import Config
-        from alembic import command
+    from alembic import command
 
-        alembic_cfg = Config("alembic.ini")
-        recho("Migration history:")
-        command.history(alembic_cfg, verbose=True)
-    except Exception as e:
-        recho(f"[red]❌Failed to get history: {e}", err=True)
+    try:
+        command.history(_migration_config(), verbose=True)
+    except Exception as exc:
+        raise click.ClickException(f"Failed to read migration history: {exc}") from exc
 
 
 @db.command("reset")
@@ -798,6 +800,7 @@ def db_reset(
     if purge_all:
         targets = [
             "experiment_runs",
+            "step_heartbeats",
             "metrics",
             "model_metrics",
             "parameters",
@@ -812,7 +815,7 @@ def db_reset(
         ]
     else:
         if purge_runs:
-            targets.extend(["experiment_runs", "metrics", "parameters", "artifacts", "runs"])
+            targets.extend(["experiment_runs", "step_heartbeats", "metrics", "parameters", "artifacts", "runs"])
         if purge_traces:
             targets.append("traces")
         if purge_artifacts and "artifacts" not in targets:
@@ -842,6 +845,7 @@ def db_reset(
         store = SQLMetadataStore()
         all_tables = {
             "runs": store.runs,
+            "step_heartbeats": store.step_heartbeats,
             "artifacts": store.artifacts,
             "metrics": store.metrics,
             "model_metrics": store.model_metrics,
@@ -1031,15 +1035,12 @@ def system_info() -> None:
     # Banner
     print_banner(console=console, subtitle="Next-Generation ML Pipeline Framework")
 
-    # System info
-    version = __version__
-
     cfg = get_config()
     ui_running = is_ui_running("localhost", cfg.ui_port)
     ui_status = f"✅ Running on :{cfg.ui_port}" if ui_running else f"❌ Not running (port {cfg.ui_port})"
 
     system_data = {
-        "FlowyML Version": version,
+        "FlowyML Version": __version__,
         "Python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         "Platform": platform.platform(),
         "Home Directory": str(cfg.flowyml_home),
@@ -1242,92 +1243,47 @@ def set_token(token: str) -> None:
 
 @cli.command()
 @click.argument("run_id")
+@click.option("--wait", is_flag=True, help="Poll until the remote run finishes and its outputs are synced")
+@click.option("--stack", "stack_name", help="Azure stack for an older run saved without a workspace")
+@click.option("--refresh", is_flag=True, help="Recheck the provider for late-published results of a finished run")
+@click.option("--timeout", type=click.IntRange(min=1), metavar="SECONDS", help="Limit local polling with --wait")
+@click.option("--project", help="Project owning the run. Use an empty value for unassigned runs.")
+def sync(
+    run_id: str,
+    project: str | None,
+    wait: bool,
+    stack_name: str | None,
+    refresh: bool,
+    timeout: int | None,
+) -> None:
+    """Pull a remote run into the local dashboard without starting a UI server."""
+    from flowyml.cli.monitoring import RunMonitor, sync_run
+
+    if timeout is not None and not wait:
+        raise click.UsageError("--timeout requires --wait")
+    sync_run(RunMonitor(run_id, timeout, project=project), wait=wait, stack_name=stack_name, refresh=refresh)
+
+
+@cli.command()
+@click.argument("run_id")
 @click.option("--step", help="Filter by step name")
-@click.option("--tail", default=100, help="Number of lines to show")
-def logs(run_id: str, step: str, tail: int) -> None:
-    """View logs for a pipeline run."""
-    from flowyml.cli.rich_utils import get_console, RICH_AVAILABLE
+@click.option(
+    "--tail",
+    type=click.IntRange(min=0),
+    default=100,
+    show_default=True,
+    help="Initial lines per log (0 shows all)",
+)
+@click.option("--follow", "-f", is_flag=True, help="Stream new output until the run finishes")
+@click.option("--timeout", type=click.IntRange(min=1), metavar="SECONDS", help="Limit local polling with --follow")
+@click.option("--project", help="Project owning the run. Use an empty value for unassigned runs.")
+def logs(run_id: str, project: str | None, step: str | None, tail: int, follow: bool, timeout: int | None) -> None:
+    """Read or follow local and cloud worker logs."""
+    from flowyml.cli.monitoring import RunMonitor, show_logs
 
-    console = get_console()
-
-    try:
-        from flowyml.storage.sql import SQLMetadataStore
-
-        store = SQLMetadataStore()
-        run = store.load_run(run_id)
-
-        if not run:
-            recho(f"[red]❌Run '{run_id}' not found.", err=True)
-            return
-
-        if RICH_AVAILABLE and console:
-            from rich.panel import Panel as RichPanel
-            from rich import box as rich_box
-
-            st = run.get("status", "—")
-            ico = {"completed": "✅", "failed": "❌", "running": "⏳"}.get(st, "❓")
-
-            lines = [
-                f"[bold cyan]📋 Run: {run_id}[/]",
-                f"  Pipeline:  {run.get('pipeline_name', '—')}",
-                f"  Status:    {ico} {st}",
-                f"  Started:   {run.get('start_time', '—')}",
-                f"  Ended:     {run.get('end_time', '—')}",
-            ]
-            dur = run.get("duration")
-            if isinstance(dur, (int, float)):
-                lines.append(f"  Duration:  {dur:.2f}s")
-
-            steps = run.get("steps") or run.get("step_results") or []
-            if isinstance(steps, list) and steps:
-                lines.append(f"\n[bold yellow]Steps ({len(steps)}):[/]")
-                for s in steps:
-                    if isinstance(s, dict):
-                        sn = s.get("step_name") or s.get("name", "—")
-                        ss = s.get("status", "—")
-                        si = {"completed": "✅", "failed": "❌", "running": "⏳"}.get(ss, "❓")
-                        sd = s.get("duration")
-                        sds = f" ({sd:.2f}s)" if isinstance(sd, (int, float)) else ""
-                        if step and sn != step:
-                            continue
-                        lines.append(f"  {si} {sn}{sds}")
-                        if s.get("error"):
-                            lines.append(f"     [red]Error: {s['error']}[/]")
-
-            metrics = run.get("metrics") or {}
-            if metrics:
-                lines.append("\n[bold green]Metrics:[/]")
-                for k, v in sorted(metrics.items()):
-                    lines.append(
-                        f"  {k}: {v:.4f}" if isinstance(v, float) else f"  {k}: {v}",
-                    )
-
-            console.print(
-                RichPanel(
-                    "\n".join(lines),
-                    border_style="cyan",
-                    box=rich_box.ROUNDED,
-                ),
-            )
-        else:
-            recho(f"Run: {run_id}")
-            recho(f"  Pipeline: {run.get('pipeline_name', '—')}")
-            recho(f"  Status: {run.get('status', '—')}")
-            steps = run.get("steps") or run.get("step_results") or []
-            if isinstance(steps, list):
-                for s in steps:
-                    if isinstance(s, dict):
-                        sn = s.get("step_name") or s.get("name", "—")
-                        if step and sn != step:
-                            continue
-                        recho(f"  Step: {sn} — {s.get('status', '—')}")
-    except Exception as e:
-        recho(f"[red]❌Error loading run: {e}", err=True)
-
-
-# ============================================================================
-# Quick Commands: flowyml go / stop / status
-# ============================================================================
+    if timeout is not None and not follow:
+        raise click.UsageError("--timeout requires --follow")
+    show_logs(RunMonitor(run_id, timeout, project=project), step=step, tail=tail, follow=follow)
 
 
 @cli.command()
@@ -2733,6 +2689,9 @@ try:
     register_enterprise_commands(cli)
 except ImportError:
     pass  # Enterprise module not installed
+
+
+cli.add_command(vscode_cli)
 
 
 if __name__ == "__main__":

@@ -1,81 +1,42 @@
 # Checkpointing & Experiment Tracking 💾
 
-flowyml ensures you never lose progress. Save pipeline state automatically and track every experiment detail.
+Local pipelines save a checkpoint after each successful step by default. Keep the run ID to resume that execution after an interruption. Calling `run()` without an ID starts a fresh execution.
 
-!!! info "What you'll learn"
-    How to resume failed pipelines and track model performance over time. Long-running pipelines *will* fail eventually — checkpointing turns a catastrophe into a minor annoyance.
-
-## Why Checkpointing Matters 💡
-
-**Without checkpointing**:
-- **Lost time**: A crash at hour 9 of a 10-hour job means restarting from hour 0
-- **Wasted compute**: Re-computing expensive intermediate steps
-- **Frustration**: "It worked on my machine, why did it fail now?"
-
-**With flowyml checkpointing**:
-- **Resume instantly**: Restart exactly where it failed
-- **Inspect state**: Load the checkpoint to debug what went wrong
-- **Skip redundant work**: Re-use successful steps
-
-## 💾 Checkpointing
-
-Checkpointing allows you to save the intermediate results of your pipeline steps. This is crucial for long-running pipelines, as it enables you to resume execution from the point of failure or to skip expensive steps that have already been computed.
-
-### Automatic Checkpointing (Default)
-
-**Checkpointing is enabled by default!** FlowyML automatically saves pipeline state after each step, allowing you to resume from failures without any additional setup.
+## Resume a local pipeline
 
 ```python
-from flowyml import Pipeline
+from flowyml import Pipeline, step
 
-# Checkpointing is enabled by default
-pipeline = Pipeline("heavy_processing")
-pipeline.add_step(load_data)
-pipeline.add_step(train_model)
-pipeline.add_step(evaluate_model)
 
-# 1. Try to run
-try:
-    result = pipeline.run()
-except Exception:
-    print("Pipeline crashed! Fix the bug and re-run.")
+@step(outputs=["examples"])
+def load_data():
+    return [1, 2, 3]
 
-# 2. Resume automatically on next run
-# FlowyML detects the previous run state and resumes from the last successful step
-result = pipeline.run()  # Automatically resumes from checkpoint
+
+@step(inputs=["examples"], outputs=["total"])
+def summarize(examples):
+    return sum(examples)
+
+
+pipeline = Pipeline.from_steps(load_data, summarize, name="summary")
+result = pipeline.run(run_id="summary-001")
+
+# After fixing a failure or restarting the process, construct the same pipeline.
+result = pipeline.rerun("summary-001")
 ```
 
-!!! tip
-    Checkpointing is enabled by default. If you want to disable it for a specific pipeline, use `Pipeline("name", enable_checkpointing=False)`.
+A rerun reads the checkpoint from the project's configured checkpoint directory. To recompute a particular step and those after it, pass `from_step="summarize"`. To disable automatic checkpoints, set `enable_checkpointing=False` when creating the pipeline.
 
-!!! tip
-    Always enable checkpointing for pipelines that take longer than 10 minutes. The storage cost is negligible compared to the compute time saved.
-
-### Manual Checkpointing
-
-For finer control, you can use the `PipelineCheckpoint` object within your steps.
+### Inspect a saved output
 
 ```python
-from flowyml import PipelineCheckpoint, step
+from flowyml import PipelineCheckpoint
+from flowyml.utils.config import get_config
 
-@step
-def train_large_model(data):
-    checkpoint = PipelineCheckpoint()
-
-    # Check if we have a saved state
-    if checkpoint.exists("model_epoch_5"):
-        model = checkpoint.load("model_epoch_5")
-        start_epoch = 5
-    else:
-        model = init_model()
-        start_epoch = 0
-
-    for epoch in range(start_epoch, 10):
-        train_one_epoch(model, data)
-        # Save state
-        checkpoint.save(f"model_epoch_{epoch+1}", model)
-
-    return model
+checkpoint = PipelineCheckpoint("summary-001", get_config().checkpoint_dir)
+if "load_data" in checkpoint.get_completed_steps():
+    examples = checkpoint.load_step_state("load_data")
+    print(examples)  # [1, 2, 3]
 ```
 
 ## 🧪 Experiment Tracking
@@ -103,7 +64,7 @@ ctx = context(
 )
 
 @step(outputs=["metrics/evaluation"])
-def evaluate_model(model):
+def evaluate_model():
     """Evaluate the trained model."""
     metrics = {"test_accuracy": 0.93, "test_loss": 0.07}
 
@@ -154,8 +115,8 @@ flowyml experiment compare <run_id_1> <run_id_2>
 # List all experiments
 flowyml experiment list
 
-# View experiment details
-flowyml experiment show <experiment_name>
+# Inspect one of the recorded runs
+flowyml runs inspect <run_id>
 ```
 
 **Python:**
@@ -233,10 +194,11 @@ If no checkpoint exists for the given `run_id`, a clear `ValueError` is raised.
 
 ### How It Works
 
-1. Each completed step's output is saved to the checkpoint store
-2. On resume, the orchestrator checks the checkpoint before each step
-3. Completed steps are skipped and their cached outputs are injected into context
-4. Execution continues from the first non-completed step
+1. FlowyML commits each successful step's return value, including `None`, before marking it complete in the checkpoint.
+2. A normal rerun restores completed steps in their recorded order. If a grouped execution stopped halfway through, its unfinished steps resume together.
+3. With `from_step`, FlowyML invalidates that step and later results before starting. If the rerun fails, another retry resumes from its last committed step.
+
+New checkpoints preserve the original return type. Older checkpoints that recorded several named outputs without recording the return type restore those values as a tuple.
 
 ### Pipeline Snapshots for Reproducibility
 

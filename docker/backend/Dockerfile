@@ -14,17 +14,20 @@ ENV PATH="/root/.local/bin:$PATH"
 
 # Copy configuration
 COPY pyproject.toml poetry.lock ./
+COPY runtime/pyproject.toml runtime/README.md runtime/LICENSE ./runtime/
+COPY light/pyproject.toml light/README.md light/LICENSE ./light/
 
 # Install dependencies
 RUN poetry config virtualenvs.create false \
-    && poetry install --no-interaction --no-ansi --no-root
+    && poetry install --only main --no-root --no-directory --no-interaction --no-ansi
 
 # Copy application code
 COPY flowyml ./flowyml
-COPY README.md ./
+COPY runtime ./runtime
+COPY README.md LICENSE alembic.ini ./
 
 # Install the package itself
-RUN poetry install --no-interaction --no-ansi
+RUN poetry install --only main --no-interaction --no-ansi
 
 # Create directories for data
 RUN mkdir -p .flowyml/artifacts .flowyml/metadata

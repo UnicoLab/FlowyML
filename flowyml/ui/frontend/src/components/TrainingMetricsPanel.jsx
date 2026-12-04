@@ -1,5 +1,4 @@
-import React, { useState, useEffect } from 'react';
-import { fetchApi } from '../utils/api';
+import React from 'react';
 import { TrainingHistoryChart } from './TrainingHistoryChart';
 import { Activity, TrendingUp, RefreshCcw, Download, ExternalLink } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -13,53 +12,7 @@ import { Button } from './ui/Button';
  * IMPORTANT: This component returns null if no training data is available,
  * so it won't render anything for non-training pipelines.
  */
-export function TrainingMetricsPanel({ runId, isRunning = false, autoRefresh = true }) {
-    const [trainingHistory, setTrainingHistory] = useState(null);
-    const [loading, setLoading] = useState(true);
-    const [error, setError] = useState(null);
-    const [lastUpdated, setLastUpdated] = useState(null);
-    const [hasChecked, setHasChecked] = useState(false);
-
-    const fetchTrainingHistory = async () => {
-        try {
-            const res = await fetchApi(`/api/runs/${runId}/training-history`);
-            if (!res.ok) {
-                throw new Error('Failed to fetch training history');
-            }
-            const data = await res.json();
-
-            if (data.has_history && data.training_history?.epochs?.length > 0) {
-                setTrainingHistory(data.training_history);
-                setLastUpdated(new Date());
-                setError(null);
-            } else {
-                setTrainingHistory(null);
-            }
-        } catch (err) {
-            console.error('Error fetching training history:', err);
-            setError(err.message);
-            setTrainingHistory(null);
-        } finally {
-            setLoading(false);
-            setHasChecked(true);
-        }
-    };
-
-    // Initial fetch
-    useEffect(() => {
-        if (runId) {
-            fetchTrainingHistory();
-        }
-    }, [runId]);
-
-    // Auto-refresh while running
-    useEffect(() => {
-        if (!isRunning || !autoRefresh) return;
-
-        const interval = setInterval(fetchTrainingHistory, 5000);
-        return () => clearInterval(interval);
-    }, [runId, isRunning, autoRefresh]);
-
+export function TrainingMetricsPanel({ runId, trainingHistory, lastUpdated, isRunning, onRefresh }) {
     // Export training history as JSON
     const handleExport = () => {
         if (!trainingHistory) return;
@@ -74,15 +27,6 @@ export function TrainingMetricsPanel({ runId, isRunning = false, autoRefresh = t
         a.click();
         URL.revokeObjectURL(url);
     };
-
-    // Show loading only briefly on first load
-    if (loading && !hasChecked) {
-        return (
-            <div className="flex items-center justify-center p-6">
-                <div className="animate-spin rounded-full h-8 w-8 border-2 border-primary-200 border-t-primary-600" />
-            </div>
-        );
-    }
 
     // Don't render anything if there's no training history
     // This makes the section completely disappear for non-training pipelines
@@ -131,7 +75,7 @@ export function TrainingMetricsPanel({ runId, isRunning = false, autoRefresh = t
                     <Button
                         variant="ghost"
                         size="sm"
-                        onClick={fetchTrainingHistory}
+                        onClick={onRefresh}
                         className="text-slate-500 hover:text-slate-700"
                     >
                         <RefreshCcw size={14} />

@@ -1,14 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { fetchApi } from '../../utils/api';
 import { Link } from 'react-router-dom';
+import { runKey, runPath } from '../../utils/runPath';
 import { PlayCircle, Package, GitBranch, TrendingUp, Activity, Clock, CheckCircle, CheckCircle2, XCircle, Loader2, Zap, ArrowRight, Database, Layers, MessageSquare, DollarSign, Hash } from 'lucide-react';
 import { Card } from '../../components/ui/Card';
-import { Badge } from '../../components/ui/Badge';
-import { StatusBadge } from '../../components/ui/ExecutionStatus';
+import { StatusBadge, StatusIcon } from '../../components/ui/ExecutionStatus';
 import { formatDate } from '../../utils/date';
 import { motion } from 'framer-motion';
 import { useProject } from '../../contexts/ProjectContext';
-import { useToast } from '../../contexts/ToastContext';
+import { needsRunRefresh } from '../../utils/runStatus';
 
 export function Dashboard() {
     const [stats, setStats] = useState(null);
@@ -17,47 +17,51 @@ export function Dashboard() {
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
     const { selectedProject } = useProject();
-    const toast = useToast();
 
     useEffect(() => {
+        const controller = new AbortController();
+        const options = { signal: controller.signal };
+        const projectParam = selectedProject ? `project=${encodeURIComponent(selectedProject)}` : '';
+        const runsUrl = `/api/runs/?limit=5${projectParam ? '&' + projectParam : ''}`;
+        const statsUrl = `/api/stats/${projectParam ? '?' + projectParam : ''}`;
+        let timer;
+        setLoading(true);
+        setError(null);
+        setStats(null);
+        setRecentRuns([]);
+        setGenaiStats(null);
         const fetchData = async () => {
-            setLoading(true);
-            setError(null);
             try {
-                const statsUrl = selectedProject
-                    ? `/api/stats?project=${encodeURIComponent(selectedProject)}`
-                    : '/api/stats';
-                const runsUrl = selectedProject
-                    ? `/api/runs/?limit=5&project=${encodeURIComponent(selectedProject)}`
-                    : '/api/runs/?limit=5';
-
-                const [statsRes, runsRes] = await Promise.all([
-                    fetchApi(statsUrl),
-                    fetchApi(runsUrl)
-                ]);
-
-                // Fetch GenAI trace stats (non-blocking)
-                fetchApi('/api/traces/stats').then(async (res) => {
-                    if (res.ok) setGenaiStats(await res.json());
-                }).catch(() => {});
-
-                if (!statsRes.ok) throw new Error(`Failed to fetch stats: ${statsRes.statusText}`);
-                if (!runsRes.ok) throw new Error(`Failed to fetch runs: ${runsRes.statusText}`);
-
-                const statsData = await statsRes.json();
+                const runsRes = await fetchApi(runsUrl, options);
+                if (!runsRes.ok) throw new Error('Unable to refresh recent runs.');
                 const runsData = await runsRes.json();
-
+                if (runsData.error) throw new Error(runsData.error);
+                // The run list syncs cloud state into the database used by the counters.
+                const statsRes = await fetchApi(statsUrl, options);
+                if (!statsRes.ok) throw new Error('Unable to refresh run statistics.');
+                const statsData = await statsRes.json();
+                if (controller.signal.aborted) return;
+                const current = runsData.runs || [];
+                setRecentRuns(current);
                 setStats(statsData);
-                setRecentRuns(runsData.runs || []);
+                setError(null);
+                timer = setTimeout(fetchData, current.some(needsRunRefresh) ? 5000 : 30000);
             } catch (err) {
-                console.error(err);
+                if (controller.signal.aborted) return;
                 setError(err.message);
-                toast.error(`Failed to load dashboard: ${err.message}`);
+                timer = setTimeout(fetchData, 5000);
             } finally {
-                setLoading(false);
+                if (!controller.signal.aborted) setLoading(false);
             }
         };
         fetchData();
+        fetchApi(`/api/traces/stats${projectParam ? '?' + projectParam : ''}`, options).then(async res => {
+            if (res.ok) {
+                const data = await res.json();
+                if (!controller.signal.aborted) setGenaiStats(data);
+            }
+        }).catch(() => {});
+        return () => { controller.abort(); clearTimeout(timer); };
     }, [selectedProject]);
 
     if (loading) {
@@ -68,7 +72,7 @@ export function Dashboard() {
         );
     }
 
-    if (error) {
+    if (error && !stats) {
         return (
             <div className="flex items-center justify-center h-96">
                 <div className="text-center p-8 bg-red-50 dark:bg-red-900/20 rounded-2xl border border-red-100 dark:border-red-800 max-w-md">
@@ -108,6 +112,7 @@ export function Dashboard() {
             variants={container}
             className="space-y-8"
         >
+            {error && <p role="status" className="text-sm text-amber-700 dark:text-amber-400">{error}</p>}
             {/* Welcome Header */}
             <motion.div variants={item} className="relative overflow-hidden bg-gradient-to-br from-primary-600 via-primary-700 to-purple-700 rounded-2xl p-8 text-white shadow-xl">
                 <div className="absolute top-0 right-0 w-64 h-64 bg-white/5 rounded-full -mr-32 -mt-32" />
@@ -217,7 +222,7 @@ export function Dashboard() {
                     <div className="space-y-3">
                         {recentRuns.length > 0 ? (
                             recentRuns.map((run, index) => (
-                                <RecentRunCard key={run.run_id} run={run} index={index} />
+                                <RecentRunCard key={runKey(run)} run={run} index={index} showProject={!selectedProject} />
                             ))
                         ) : (
                             <Card className="p-12 text-center border-dashed">
@@ -237,7 +242,7 @@ export function Dashboard() {
 
                     <div className="space-y-3">
                         <QuickStatCard
-                            label="Completed Today"
+                            label="Completed Runs"
                             value={stats?.completed_runs || 0}
                             icon={<CheckCircle size={18} />}
                             color="emerald"
@@ -292,26 +297,18 @@ function MetricCard({ icon, label, value, color }) {
     );
 }
 
-function RecentRunCard({ run, index }) {
-    const statusConfig = {
-        completed: { icon: <CheckCircle size={16} />, color: 'text-emerald-500', bg: 'bg-emerald-50 dark:bg-emerald-900/20' },
-        failed: { icon: <XCircle size={16} />, color: 'text-rose-500', bg: 'bg-rose-50 dark:bg-rose-900/20' },
-        running: { icon: <Activity size={16} className="animate-pulse" />, color: 'text-amber-500', bg: 'bg-amber-50 dark:bg-amber-900/20' }
-    };
-
-    const config = statusConfig[run.status] || statusConfig.completed;
-
+function RecentRunCard({ run, index, showProject }) {
     return (
         <motion.div
             initial={{ opacity: 0, x: -20 }}
             animate={{ opacity: 1, x: 0 }}
             transition={{ delay: index * 0.1 }}
         >
-            <Link to={`/runs/${run.run_id}`}>
+            <Link to={runPath(run.run_id, run.project)}>
                 <Card className="group hover:shadow-md hover:border-primary-200 transition-all duration-200">
                     <div className="flex items-center gap-3">
-                        <div className={`p-2 rounded-lg ${config.bg} ${config.color}`}>
-                            {config.icon}
+                        <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800">
+                            <StatusIcon status={run.status} />
                         </div>
                         <div className="flex-1 min-w-0">
                             <h4 className="font-semibold text-slate-900 dark:text-white truncate group-hover:text-primary-600 dark:group-hover:text-primary-400 transition-colors">
@@ -319,6 +316,7 @@ function RecentRunCard({ run, index }) {
                             </h4>
                             <div className="flex items-center gap-2 text-xs text-slate-500 mt-0.5">
                                 <span className="font-mono">{run.run_id?.substring(0, 8) || 'N/A'}</span>
+                                {showProject && <span>{run.project || 'Unassigned'}</span>}
                                 {run.start_time && (
                                     <>
                                         <span>•</span>
@@ -327,9 +325,7 @@ function RecentRunCard({ run, index }) {
                                 )}
                             </div>
                         </div>
-                        <Badge variant={run.status === 'completed' ? 'success' : run.status === 'failed' ? 'danger' : 'warning'} className="text-xs">
-                            {run.status}
-                        </Badge>
+                        <StatusBadge status={run.status} />
                     </div>
                 </Card>
             </Link>

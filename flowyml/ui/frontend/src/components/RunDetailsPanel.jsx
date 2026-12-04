@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { fetchApi } from '../utils/api';
 import {
     PlayCircle,
@@ -20,65 +20,88 @@ import { Badge } from './ui/Badge';
 import { Button } from './ui/Button';
 import { formatDate } from '../utils/date';
 import { Link } from 'react-router-dom';
+import { runApiPath, runPath } from '../utils/runPath';
 import { motion } from 'framer-motion';
 import { StatusBadge } from './ui/ExecutionStatus';
 import { PipelineGraph } from './PipelineGraph';
 import { ProjectSelector } from './ProjectSelector';
+import { RunLogs } from './RunLogs';
+import { needsRunRefresh, stepStatus } from '../utils/runStatus';
 
-export function RunDetailsPanel({ run, onClose }) {
-    const [details, setDetails] = useState(null);
-    const [artifacts, setArtifacts] = useState([]);
-    const [loading, setLoading] = useState(false);
-    const [activeTab, setActiveTab] = useState('overview'); // overview, steps, artifacts
+export function RunDetailsPanel({ run, onClose, onProjectUpdate }) {
+    const [localDetails, setLocalDetails] = useState(null);
+    const [artifacts, setArtifacts] = useState(null);
+    const [error, setError] = useState('');
+    const [activeTab, setActiveTab] = useState('overview');
+    const [logSelection, setLogSelection] = useState(null);
+    const projectMutation = useRef(null);
+    useEffect(() => () => {
+        projectMutation.current?.abort();
+        projectMutation.current = null;
+    }, []);
     const [currentProject, setCurrentProject] = useState(run?.project);
 
+    useEffect(() => { setCurrentProject(run?.project); }, [run?.project]);
+
     useEffect(() => {
-        if (run) {
-            fetchRunDetails();
-            setCurrentProject(run.project);
-        }
-    }, [run]);
-
-    const fetchRunDetails = async () => {
-        setLoading(true);
-        try {
-            const [runRes, assetsRes] = await Promise.all([
-                fetchApi(`/api/runs/${run.run_id}`),
-                fetchApi(`/api/assets/?run_id=${run.run_id}`)
-            ]);
-
-            const data = await runRes.json();
-            const assetsData = await assetsRes.json();
-
-            setDetails(data);
-            setArtifacts(assetsData.assets || []);
-
-            if (data.project) setCurrentProject(data.project);
-        } catch (error) {
-            console.error('Failed to fetch run details:', error);
-        } finally {
-            setLoading(false);
-        }
-    };
+        if (!run) return;
+        const controller = new AbortController();
+        const fetchSection = async () => {
+            try {
+                setError('');
+                if (activeTab === 'artifacts') {
+                    const res = await fetchApi(runApiPath(run.run_id, run.project, '/artifacts'), { signal: controller.signal });
+                    if (!res.ok) throw new Error('Unable to load run artifacts.');
+                    const data = await res.json();
+                    if (!controller.signal.aborted) setArtifacts(data.artifacts || []);
+                } else if (activeTab === 'steps' && !run.is_remote && needsRunRefresh(run)) {
+                    // Local step heartbeats are injected by the run detail endpoint.
+                    const res = await fetchApi(runApiPath(run.run_id, run.project), { signal: controller.signal });
+                    if (!res.ok) throw new Error('Unable to refresh step heartbeats.');
+                    const data = await res.json();
+                    if (!controller.signal.aborted) setLocalDetails({ run, data });
+                }
+            } catch (err) {
+                if (!controller.signal.aborted) setError(err.message);
+            }
+        };
+        fetchSection();
+        return () => controller.abort();
+    }, [run, activeTab]);
 
     const handleProjectUpdate = async (newProject) => {
+        if (projectMutation.current) return;
+        const controller = new AbortController();
+        projectMutation.current = controller;
         try {
-            await fetchApi(`/api/runs/${run.run_id}/project`, {
-                method: 'PUT',
+            const res = await fetchApi(runApiPath(run.run_id, run.project, '/project'), {
+                method: 'PUT', signal: controller.signal,
                 headers: {
                     'Content-Type': 'application/json',
                 },
                 body: JSON.stringify({ project_name: newProject })
             });
+            if (!res.ok) {
+                const { detail } = await res.json();
+                throw new Error((typeof detail === 'string' ? detail : detail?.message) || 'Unable to update project.');
+            }
+            if (controller.signal.aborted) return;
             setCurrentProject(newProject);
+            onProjectUpdate?.(run, newProject);
         } catch (error) {
-            console.error('Failed to update project:', error);
+            if (!controller.signal.aborted) setError(error.message);
+        } finally {
+            if (projectMutation.current === controller) projectMutation.current = null;
         }
     };
 
     if (!run) return null;
 
-    const runData = details || run;
+    const runData = localDetails?.run === run ? localDetails.data : run;
+    const steps = Object.keys(runData.steps || {});
+    const hasJobLog = Boolean(runData.remote_job_id);
+    const selectedLog = steps.includes(logSelection) || (hasJobLog && logSelection === '') ? logSelection : steps[0] || '';
+
 
     return (
         <div className="h-full flex flex-col bg-white dark:bg-slate-900">
@@ -118,7 +141,7 @@ export function RunDetailsPanel({ run, onClose }) {
                         </div>
                     </div>
                     <div className="flex items-center gap-2">
-                        <Link to={`/runs/${runData.run_id}`}>
+                        <Link to={runPath(runData.run_id, run.project)}>
                             <Button variant="outline" size="sm">
                                 Full View <ArrowRight size={16} className="ml-1" />
                             </Button>
@@ -133,13 +156,13 @@ export function RunDetailsPanel({ run, onClose }) {
                 <div className="grid grid-cols-3 gap-4">
                     <StatCard
                         label="Duration"
-                        value={runData.duration ? `${runData.duration.toFixed(2)}s` : '-'}
+                        value={typeof runData.duration === 'number' ? `${runData.duration.toFixed(2)}s` : '-'}
                         icon={Clock}
                         color="blue"
                     />
                     <StatCard
                         label="Started"
-                        value={runData.start_time ? formatDate(runData.start_time, 'MMM d, HH:mm') : '-'}
+                        value={formatDate(runData.start_time, 'MMM d, HH:mm')}
                         icon={Calendar}
                         color="purple"
                     />
@@ -169,6 +192,12 @@ export function RunDetailsPanel({ run, onClose }) {
                         label="Steps"
                     />
                     <TabButton
+                        active={activeTab === 'logs'}
+                        onClick={() => setActiveTab('logs')}
+                        icon={Terminal}
+                        label="Logs"
+                    />
+                    <TabButton
                         active={activeTab === 'artifacts'}
                         onClick={() => setActiveTab('artifacts')}
                         icon={Box}
@@ -177,12 +206,23 @@ export function RunDetailsPanel({ run, onClose }) {
                 </div>
 
                 <div className="flex-1 overflow-y-auto bg-slate-50 dark:bg-slate-900/50 p-4">
-                    {loading ? (
-                        <div className="flex justify-center py-12">
-                            <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary-600"></div>
+                    {error && <p role="status" className="mb-3 text-sm text-amber-700 dark:text-amber-400">{error}</p>}
+                    {activeTab === 'logs' && (
+                        <div className="space-y-3">
+                            {(hasJobLog || steps.length > 0) ? (
+                                <>
+                                    <select aria-label="Log source" value={selectedLog}
+                                        onChange={event => setLogSelection(event.target.value)}
+                                        className="max-w-full rounded-lg border border-slate-200 bg-white p-2 text-sm dark:border-slate-700 dark:bg-slate-800">
+                                        {hasJobLog && <option value="">Job log</option>}
+                                        {steps.map(name => <option key={name} value={name}>{name}</option>)}
+                                    </select>
+                                    <RunLogs key={selectedLog} runId={run.run_id} project={run.project} stepName={selectedLog || undefined}
+                                        isRunning={needsRunRefresh(run)} />
+                                </>
+                            ) : <p className="text-sm text-slate-500">Waiting for the first step.</p>}
                         </div>
-                    ) : (
-                        <>
+                    )}
                             {activeTab === 'overview' && (
                                 <div className="space-y-4">
                                     {/* DAG Visualization Preview */}
@@ -225,11 +265,12 @@ export function RunDetailsPanel({ run, onClose }) {
                                         <div key={stepId} className="bg-white dark:bg-slate-800 p-3 rounded-xl border border-slate-200 dark:border-slate-700">
                                             <div className="flex items-center justify-between mb-2">
                                                 <div className="flex items-center gap-2">
-                                                    <StatusBadge status={step.success ? 'completed' : step.error ? 'failed' : 'running'} size="sm" />
+                                                    <StatusBadge status={stepStatus(step)} />
+                                                    {step.status_scope === 'job' && <span className="text-xs text-slate-500">Job status</span>}
                                                     <span className="font-medium text-slate-900 dark:text-white">{stepId}</span>
                                                 </div>
                                                 <span className="text-xs text-slate-500 font-mono">
-                                                    {step.duration ? `${step.duration.toFixed(2)}s` : '-'}
+                                                    {typeof step.duration === 'number' ? `${step.duration.toFixed(2)}s` : '-'}
                                                 </span>
                                             </div>
                                             {
@@ -277,7 +318,9 @@ export function RunDetailsPanel({ run, onClose }) {
 
                             {activeTab === 'artifacts' && (
                                 <div className="space-y-3">
-                                    {artifacts.length > 0 ? (
+                                    {artifacts === null ? (
+                                        <p role="status" className="text-sm text-slate-500">{error ? '' : 'Loading artifacts…'}</p>
+                                    ) : artifacts.length > 0 ? (
                                         artifacts.map(art => (
                                             <div
                                                 key={art.artifact_id}
@@ -292,7 +335,7 @@ export function RunDetailsPanel({ run, onClose }) {
                                                     </p>
                                                     <p className="text-xs text-slate-500 truncate">{art.type}</p>
                                                 </div>
-                                                <Link to={`/runs/${run.run_id}`}>
+                                                <Link to={runPath(run.run_id, run.project)}>
                                                     <Button variant="ghost" size="sm">
                                                         <ArrowRight size={14} />
                                                     </Button>
@@ -306,8 +349,6 @@ export function RunDetailsPanel({ run, onClose }) {
                                     )}
                                 </div>
                             )}
-                        </>
-                    )}
                 </div>
             </div>
         </div >
