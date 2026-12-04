@@ -139,7 +139,7 @@ class Sources:
                 return self.ports[file][ref]
         else:
             for step in item.get("steps", []):
-                if step["symbol"] == ref:
+                if step["symbol"] == ref and not step.get("scope"):
                     return {**step, "file": str(file)}
         seen = seen | {(file, ref)}
         for stmt in tree.body:
@@ -165,6 +165,72 @@ class Sources:
                     if path:
                         return self.resolve(path, suffix, seen, port=port)
         return None
+
+    def discovered(self, file, entry):
+        """Read visible declarations and registrations from local source without importing it."""
+        tree, row = self.read(file)
+        scope = entry.get("scope", "")
+        cutoff = entry["discoveryLine"]
+        light = bool(entry.get("light"))
+        visible, registered = {}, {}
+        partial = False
+
+        def collect(step, path, direct):
+            if step.get("light") != light or step.get("register") is False:
+                return
+            key = (str(path), step["line"])
+            record = {**step, "file": str(path)}
+            if direct:
+                visible[key] = record
+            if step.get("registered"):
+                registered[key] = record
+
+        visited = set()
+
+        def scan_imports(statements, source, direct):
+            nonlocal partial
+            for stmt in statements:
+                if not isinstance(stmt, (ast.ImportFrom, ast.Import)):
+                    continue
+                for alias in stmt.names:
+                    module = stmt.module or "" if isinstance(stmt, ast.ImportFrom) else alias.name
+                    if module.split(".")[0] in {"flowyml", "flowyml_light"}:
+                        continue
+                    level = stmt.level if isinstance(stmt, ast.ImportFrom) else 0
+                    path = self.module_path(source, module, level)
+                    if isinstance(stmt, ast.ImportFrom):
+                        if alias.name == "*":
+                            partial = True
+                        elif path and direct:
+                            item = self.resolve(path, alias.name)
+                            if item is not None:
+                                collect(item, item["file"], True)
+                        if not module:
+                            path = self.module_path(source, alias.name, level) or path
+                    if path is None or path == file or path in visited:
+                        continue
+                    visited.add(path)
+                    imported, data = self.read(path)
+                    for item in data.get("steps", []):
+                        if not item.get("scope"):
+                            collect(item, path, False)
+                    scan_imports(imported.body, path, False)
+
+        for item in row.get("steps", []):
+            owner = item.get("scope", "")
+            if (not owner and (scope or item["line"] < cutoff)) or (owner == scope and item["line"] < cutoff):
+                collect(item, file, True)
+        scan_imports([stmt for stmt in tree.body if scope or stmt.lineno - 1 < cutoff], file, True)
+        if scope:
+            func = next((stmt for stmt in tree.body if isinstance(stmt, ast.FunctionDef) and stmt.name == scope), None)
+            if func:
+                scan_imports([stmt for stmt in func.body if stmt.lineno - 1 < cutoff], file, True)
+        selected = {k: v for k, v in registered.items() if v.get("pipelineTag") in (None, entry["name"])}
+        if light and not any(v.get("pipelineTag") == entry["name"] for v in selected.values()):
+            selected.update((k, v) for k, v in visible.items() if v.get("pipelineTag") in (None, entry["name"]))
+        if not light and not selected:
+            selected = registered
+        return list(selected.values()), partial or not selected
 
 
 def build_graph(title, steps, partial, source, entry=None):
@@ -209,14 +275,32 @@ def build_graph(title, steps, partial, source, entry=None):
         if len(group) > 1:
             for n in group:
                 issue("warning", f"More than one step declares output '{asset}'.", n)
+    context_keys = set(entry.get("contextKeys", [])) if entry else set()
     for node in nodes:
+        if node.get("light") and entry:
+            if node.get("inferredInputs"):
+                node["inputs"] = [
+                    name
+                    for name in node["inputs"]
+                    if name not in context_keys or name in producers or name in external_inputs
+                ]
+            node["contextParams"] = [
+                name
+                for name in node.get("parameters", [])
+                if name in context_keys and name not in node["inputs"] and name not in node.get("boundParameters", [])
+            ]
         if node["dynamic"]:
             issue("information", "Some asset names are computed at runtime.", node)
         for asset in dict.fromkeys(node["inputs"]):
             group = producers.get(asset, [])
             if len(group) == 1 and group[0]["name"] not in node["dependencies"]:
                 node["dependencies"].append(group[0]["name"])
-            elif not group and not unknown_assets and asset not in external_inputs:
+            elif (
+                not group
+                and not unknown_assets
+                and asset not in external_inputs
+                and not (entry and entry.get("dynamicContext") and node.get("inferredInputs"))
+            ):
                 region = "this file" if not entry else "the visible steps" if partial else "this pipeline"
                 matches = get_close_matches(
                     asset,
@@ -260,7 +344,7 @@ def preview(request):
         return {"error": exc.msg, "line": max(0, (exc.lineno or 1) - 1), "file": str(file)}
     constructors = set()
     for stmt in tree.body:
-        if isinstance(stmt, ast.ImportFrom) and (stmt.module or "").split(".")[0] == "flowyml":
+        if isinstance(stmt, ast.ImportFrom) and (stmt.module or "").split(".")[0] in {"flowyml", "flowyml_light"}:
             constructors.update(a.asname or a.name for a in stmt.names if a.name in {"Pipeline", "VersionedPipeline"})
             if stmt.module == "flowyml":
                 constructors.update((a.asname or "light") + ".Pipeline" for a in stmt.names if a.name == "light")
@@ -276,7 +360,16 @@ def preview(request):
     for entry in row.get("pipelines", []):
         members = declared_members(tree.body, entry["symbol"], constructors, light=entry.get("light", False))
         try:
-            steps = [sources.resolve(file, ref) for ref in members or []]
+            if entry.get("autoDiscover"):
+                steps, partial = sources.discovered(file, entry)
+            else:
+                local_steps = {
+                    item["symbol"]: {**item, "file": str(file)}
+                    for item in row.get("steps", [])
+                    if item.get("scope") and item["scope"] == entry.get("scope")
+                }
+                steps = [local_steps.get(ref) or sources.resolve(file, ref) for ref in members or []]
+                partial = members is None or None in steps
         except SyntaxError as exc:
             return {
                 "error": exc.msg,
@@ -284,7 +377,7 @@ def preview(request):
                 "file": exc.filename,
                 "files": sorted(map(str, sources.files)),
             }
-        graphs.append(build_graph(entry["name"], steps, members is None or None in steps, file, entry))
+        graphs.append(build_graph(entry["name"], steps, partial, file, entry))
     local = [{**s, "file": str(file)} for s in row.get("steps", [])]
     included = {(n["file"], n["symbol"]) for g in graphs for n in g["nodes"]}
     if local and (not graphs or any((str(file), s["symbol"]) not in included for s in local)):

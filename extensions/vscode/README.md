@@ -2,6 +2,8 @@
 
 Open FlowyML notebooks as native VS Code notebooks and explore Python pipelines from the **FlowyML** activity bar.
 
+For Light pipelines, opening the file previews steps discovered by `Pipeline("name")`, `Pipeline.discover(...)` or `auto_discover=True`. Select a step to inspect its **Context parameters** alongside its input and output artifacts. The preview reads declarations and includes unsaved edits. The **Build SDK graph** button resolves dynamically constructed jobs in trusted workspaces.
+
 ## Install
 
 Download `flowyml-studio.vsix` from the FlowyML SDK release that includes Studio and choose **Extensions → … → Install from VSIX**. The SDK can also install the matching release asset.

@@ -968,7 +968,7 @@ class LocalExecutor(Executor):
             # Inject context parameters for this specific step
             if context is not None:
                 # Use context object to inject params per step
-                step_context_params = context.inject_params(step.func)
+                step_context_params = step.context_arguments(context)
             elif context_params is not None:
                 # Fallback to provided context_params (backward compatibility)
                 step_context_params = context_params

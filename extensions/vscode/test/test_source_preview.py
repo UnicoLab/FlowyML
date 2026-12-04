@@ -128,6 +128,83 @@ job = Pipeline.from_steps(sample, summarize, dynamic, name="demo", inputs="scale
         self.assertTrue(dynamic["dynamic"])
         self.assertFalse(any(i["severity"] == "error" for i in graph["issues"]))
 
+    def test_auto_discovery_matches_context_and_visible_imports_before_construction(self):
+        graph = self.graph(
+            """from flowyml.light import Pipeline, step, Context
+from .values import samples as observations
+from .values import samples as duplicate
+defaults = Context(gain=2).inherit(samples="existing artifact")
+@step
+def score(samples, gain, /, *, bias=0): pass
+@step(register=False)
+def excluded(missing): pass
+job = Pipeline("scores", context=defaults.inherit(bias=1))
+@step
+def later(unrelated): pass
+""",
+            **{"values.py": "from flowyml.light import step\n@step\ndef samples(): raise RuntimeError('preview ran')"},
+        )["graphs"][0]
+        self.assertEqual(graph["issues"], [])
+        nodes = {node["label"]: node for node in graph["nodes"]}
+        self.assertEqual(set(nodes), {"samples", "score"})
+        self.assertEqual(nodes["score"]["inputs"], ["samples"])
+        self.assertEqual(nodes["score"]["contextParams"], ["gain", "bias"])
+        self.assertEqual(nodes["score"]["dependencies"], [nodes["samples"]["name"]])
+
+    def test_discovery_separates_factory_scopes_registered_tags_and_explicit_ports(self):
+        graph = self.graph(
+            """from flowyml_light import Pipeline, step
+@step
+def unrelated(): pass
+def example():
+    @step(pipeline="scoped")
+    def source(): pass
+    @step(inputs={"value": "source"}, pipeline="scoped")
+    def score(value, gain): pass
+    defaults = {"value": 999, "gain": 4}
+    return Pipeline.discover("scoped", context=defaults)
+def outside():
+    @step
+    def noise(): pass
+""",
+        )["graphs"][0]
+        self.assertEqual(graph["issues"], [])
+        nodes = {node["label"]: node for node in graph["nodes"]}
+        self.assertEqual(set(nodes), {"source", "score"})
+        self.assertEqual(nodes["score"]["contextParams"], ["gain"])
+        self.assertEqual(nodes["score"]["dependencies"], [nodes["source"]["name"]])
+
+    def test_existing_functions_wrapped_into_an_autodiscovered_job(self):
+        graph = self.graph(
+            """from flowyml.light import Dataset, Pipeline, step
+rows = Dataset("source/data", list)
+def extract(): return [1, 2]
+def total(values, scale): return sum(values) * scale
+read = step(extract, outputs=rows)
+report = step(inputs={"values": rows}, cache=True)(total)
+job = Pipeline("summary", context={"scale": 3})
+""",
+        )["graphs"][0]
+        self.assertEqual(graph["issues"], [])
+        read, report = graph["nodes"]
+        self.assertEqual((read["symbol"], read["label"]), ("read", "extract"))
+        self.assertEqual((report["symbol"], report["label"]), ("report", "total"))
+        self.assertEqual(report["contextParams"], ["scale"])
+        self.assertEqual(report["dependencies"], [read["name"]])
+        self.assertEqual(report["portDetails"]["source/data"]["type"], "Dataset")
+
+    def test_discovered_graph_reports_genuinely_unbound_artifacts(self):
+        graph = self.graph(
+            """from flowyml.light import Pipeline, step
+@step
+def compute(gain, typo): pass
+job = Pipeline.discover("missing", context={"gain": 2})
+""",
+        )["graphs"][0]
+        self.assertEqual(graph["nodes"][0]["inputs"], ["typo"])
+        self.assertEqual([i["severity"] for i in graph["issues"]], ["error"])
+        self.assertIn("typo", graph["issues"][0]["message"])
+
     def test_checks_missing_assets_duplicates_and_cycle_at_the_source(self):
         result = self.graph(
             """from flowyml import Pipeline as P, step

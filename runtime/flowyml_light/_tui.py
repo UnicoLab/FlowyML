@@ -45,11 +45,12 @@ class JobApp(App):
     #log { height: 1fr; min-height: 4; border: round $primary-darken-2; }
     """
 
-    def __init__(self, job, inputs, cache_dir, observer=None):
+    def __init__(self, job, inputs, cache_dir, observer=None, *, context=None):
         super().__init__()
         self.job = job
         self.job_inputs = inputs
         self.cache_dir = cache_dir
+        self.job_context = context
         self.observer = observer
         self.ordered = [node.step for node in job.dag.topological_sort()]
         self.outcome = None
@@ -109,7 +110,7 @@ class JobApp(App):
                 self.observer(event)
 
         try:
-            result = self.job.run(self.job_inputs, cache_dir=self.cache_dir, on_event=observe)
+            result = self.job.run(self.job_inputs, cache_dir=self.cache_dir, on_event=observe, context=self.job_context)
         except BaseException as exc:
             self.call_from_thread(self._finished, None, exc)
         else:
@@ -171,6 +172,9 @@ class JobApp(App):
                     lines.append("  " + port.description)
                 if port.name in self.artifacts:
                     lines.append("  " + _preview(self.artifacts[port.name]))
+        keys = self.job.context.keys() | (set(self.job_context.keys()) if self.job_context is not None else set())
+        if params := item.context_parameters(keys):
+            lines.extend(["", "Context", "  " + ", ".join(params)])
         if item.tags:
             lines.extend(["", "Tags", "  " + ", ".join(f"{k}={v}" for k, v in item.tags.items())])
         if item.resources or item.execution_group:

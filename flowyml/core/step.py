@@ -244,6 +244,10 @@ class Step:
         input_str = json.dumps(inputs, sort_keys=True, default=str)
         return hashlib.sha256(input_str.encode()).hexdigest()[:16]
 
+    def context_arguments(self, context, *, include_all=False):
+        """Select the context a caller passes to the step and its condition."""
+        return context.to_dict() if include_all else context.inject_params(self.func)
+
     def get_cache_key(
         self,
         inputs: dict[str, Any] | None = None,

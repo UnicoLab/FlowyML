@@ -332,6 +332,7 @@ function detail(row) {
         ['Downstream', row.children],
         ['Inputs', node.inputs],
         ['Outputs', node.outputs],
+        ['Context parameters', node.contextParams || []],
     ]) {
         if (!values.length) continue;
         const section = el('section'),
@@ -350,6 +351,8 @@ function detail(row) {
                 item.append(button);
                 const assets = title === 'Upstream' ? sharedAssets(value, row) : sharedAssets(row, value);
                 if (assets.length) item.append(el('code', assets.join(' · '), 'connection-names'));
+            } else if (title === 'Context parameters') {
+                item.append(el('code', value));
             } else {
                 const trace = el('button', value, 'trace-port');
                 trace.title = 'Trace ' + (title === 'Inputs' ? 'input ' : 'output ') + value;
@@ -523,6 +526,7 @@ function layout(data) {
             node.artifact?.declared?.pythonType,
             ...node.inputs,
             ...node.outputs,
+            ...(node.contextParams || []),
         ]
             .filter(Boolean)
             .join('\n')

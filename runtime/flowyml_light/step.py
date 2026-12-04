@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 import inspect
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -121,11 +122,12 @@ class Step(Generic[P, R]):
         if len({out.name for out in self.outputs}) != len(self.outputs):
             raise ValueError(f"Step {self.name!r} declares the same output more than once")
         self.signature = inspect.signature(func)
+        self._inferred_inputs = inputs is None
         self._bindings, self._varargs = self._bind_inputs(inputs)
         self.inputs = (*self._bindings.values(), *self._varargs)
         # Check the calling convention now, before any upstream function can run.
         try:
-            self.arguments(dict.fromkeys(port.name for port in self.inputs))
+            self.arguments(dict.fromkeys(port.name for port in self.inputs), partial=True)
         except TypeError as exc:
             raise TypeError(f"Invalid inputs for step {self.name!r}: {exc}") from exc
         update_wrapper(self, func, updated=())
@@ -161,8 +163,29 @@ class Step(Generic[P, R]):
             bindings[name] = port
         return bindings, tuple(varargs)
 
-    def arguments(self, values: Mapping[str, Any]) -> inspect.BoundArguments:
+    def for_pipeline(self, context_keys, artifacts):
+        """Resolve inferred names against this pipeline without modifying a reusable declaration."""
+        if not self._inferred_inputs or not (self._bindings.keys() & (context_keys - artifacts)):
+            return self
+        bound = copy(self)
+        bound._bindings = {k: v for k, v in self._bindings.items() if k in artifacts or k not in context_keys}
+        bound.inputs = tuple(bound._bindings.values())
+        return bound
+
+    def context_parameters(self, context):
+        """Return named parameters this pipeline supplies from configuration."""
+        return [
+            name
+            for name, param in self.signature.parameters.items()
+            if name in context
+            and name not in self._bindings
+            and param.kind not in (Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD)
+        ]
+
+    def arguments(self, values: Mapping[str, Any], context=None, *, partial=False) -> inspect.BoundArguments:
         kwargs = {name: values[port.name] for name, port in self._bindings.items()}
+        if context:
+            kwargs.update((name, context[name]) for name in self.context_parameters(context))
         args = []
         for p in self.signature.parameters.values():
             if p.kind == Parameter.POSITIONAL_ONLY or (self._varargs and p.kind == Parameter.POSITIONAL_OR_KEYWORD):
@@ -170,10 +193,13 @@ class Step(Generic[P, R]):
                     args.append(kwargs.pop(p.name))
                 elif p.default is not Parameter.empty:
                     args.append(p.default)
-                else:
+                elif not partial:
                     raise TypeError(f"missing required argument {p.name!r}")
+                else:
+                    # Keep positional indices aligned while validating the decorator's structure.
+                    args.append(None)
         args.extend(values[port.name] for port in self._varargs)
-        return self.signature.bind(*args, **kwargs)
+        return (self.signature.bind_partial if partial else self.signature.bind)(*args, **kwargs)
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
         if planning_active():
@@ -190,12 +216,12 @@ class Step(Generic[P, R]):
             port.check(outputs[port.name], f"Step {self.name!r}")
         return outputs
 
-    def should_run(self, values: Mapping[str, Any]) -> bool:
+    def should_run(self, values: Mapping[str, Any], context=None) -> bool:
         if self.condition is None:
             return True
-        bound = self.arguments(values)
+        bound = self.arguments(values, context)
         bound.apply_defaults()
-        available = {**{p.name: values[p.name] for p in self.inputs}, **bound.arguments}
+        available = {**(context or {}), **{p.name: values[p.name] for p in self.inputs}, **bound.arguments}
         signature = inspect.signature(self.condition)
         params = signature.parameters.values()
         args = []
@@ -254,6 +280,7 @@ def step(
             resources=resources,
             execution_group=execution_group,
         )
+        item.discoverable = register is not False
         if register is True or (register is None and pipeline is not None):
             key = metadata.get("pipeline"), item.name
             previous = _registry.get(key)

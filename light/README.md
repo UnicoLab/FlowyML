@@ -43,7 +43,38 @@ if __name__ == "__main__":
 
 `extract_amounts` and `add_amounts` can be called, unit tested, and debugged directly. An artifact names a value in memory. Its optional Python class is checked at the boundary. The mapping `{"values": amounts}` tells the runner which artifact supplies the function's `values` argument.
 
-For shorter jobs, decorate a function with `@step`. Its required parameter names become input artifact names, and the function name becomes its output name. For multiple outputs, declare a sequence of names and return a matching tuple, list, or dictionary. Pass `outputs=[]` for a step that just performs an action.
+For shorter jobs, decorate a function with `@step`. Its required parameter names connect to artifacts or pipeline context, and the function name becomes its output name. For multiple outputs, declare a sequence of names and return a matching tuple, list, or dictionary. Pass `outputs=[]` for a step that just performs an action.
+
+## Build the DAG automatically
+
+Define the steps in any order and construct the pipeline after their declarations. Leaving out the step list enables discovery. FlowyML wires matching artifact names, checks the connections and determines the execution order. Save this example as `scores.py`.
+
+```python
+from flowyml.light import Context, Pipeline, current_context, step
+
+
+@step(cache=True)
+def score(samples, scale):
+    return {"score": sum(samples) * scale, "dataset": current_context().dataset}
+
+
+@step
+def samples():
+    return [2, 3]
+
+
+job = Pipeline("scores", context=Context(scale=2, dataset="train"))
+
+if __name__ == "__main__":
+    assert job.build().get_dependencies("score") == {"samples"}
+    assert job.run(context={"scale": 3})["score"]["score"] == 15
+```
+
+`Pipeline.discover("scores", context=...)` and `auto_discover=True` make discovery explicit. In a module or factory, discovery finds visible decorated steps, including directly imported steps. To select a family across modules, decorate its members with `@step(pipeline="scores")` and import those modules before discovery. Use `register=False` for helpers that should only run in explicit pipelines.
+
+Parameters such as `scale` come from context when there is no matching artifact. Declared pipeline inputs and step outputs take precedence over a context key of the same name. Nested helpers, conditions and event callbacks can read the active configuration via `current_context()`. Each invocation starts with its own parameter mapping and restores the enclosing run's context on return. Cache keys include run configuration, so a change used inside a helper also invalidates cached results.
+
+Run `flowyml inspect scores.py:job` to see the connections and context parameter names. Use `flowyml run scores.py:job --tui -c dataset=validation` to override a setting in the terminal inspector. CLI overrides are strings. Pass Python values directly to `job.run(context=...)` for typed overrides.
 
 ## Inspect and debug
 
@@ -79,7 +110,7 @@ Use `Dataset("training/rows", list)`, `Metrics("training/metrics", dict)`, `Mode
 
 Set `cache=True` on a step to reuse its results across Python invocations. Entries go in `.flowyml-light/cache` by default. Choose a directory with `job.run(inputs, cache_dir="my-cache")`, or pass `cache_dir=None` to execute every step when debugging.
 
-Cache keys include the function code, arguments, defaults, and supported closure values. Pass changing configuration or external data as inputs. For file reads and other operations that depend on outside state, leave caching disabled. The disk cache supports JSON values including nested lists and dictionaries with string keys. For a custom model or dataset, pass `encode=` and `decode=` functions to its artifact declaration to convert between the Python object and a JSON value. Other objects pass through in memory. Jobs with caching disabled create no FlowyML files, databases, or background services.
+Cache keys include the function code, arguments, run context, defaults, and supported closure values. Pass changing configuration or external data as inputs. For file reads and other operations that depend on outside state, leave caching disabled. The disk cache supports JSON values including nested lists and dictionaries with string keys. For a custom model or dataset, pass `encode=` and `decode=` functions to its artifact declaration to convert between the Python object and a JSON value. Other objects pass through in memory. Jobs with caching disabled create no FlowyML files, databases, or background services.
 
 ## Use the same job with the SDK
 

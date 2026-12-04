@@ -1,7 +1,7 @@
 import importlib.util
 import unittest
 
-from flowyml.light import Dataset, Metrics, Pipeline, step
+from flowyml.light import Dataset, Metrics, Pipeline, current_context, step
 
 
 @unittest.skipUnless(importlib.util.find_spec("textual"), "optional TUI extra")
@@ -15,20 +15,21 @@ class TerminalInspector(unittest.IsolatedAsyncioTestCase):
         metrics = Metrics("metrics", dict, "Training metrics")
 
         @step(inputs=data, outputs=metrics)
-        def measure(rows):
+        def measure(rows, divisor):
             nonlocal attempts
             attempts += 1
             print("user output")
             if attempts == 2:
                 raise ValueError("invalid row")
-            return {"loss": len(rows) / 10}
+            self.assertEqual(current_context().divisor, divisor)
+            return {"loss": len(rows) / divisor}
 
         @step(inputs=metrics)
         def publish(metrics):
             return metrics["loss"]
 
-        job = Pipeline.from_steps(publish, measure, name="training", inputs=data)
-        app = JobApp(job, {"rows": [1]}, cache_dir=None)
+        job = Pipeline.from_steps(publish, measure, name="training", inputs=data, context={"divisor": 2})
+        app = JobApp(job, {"rows": [1]}, cache_dir=None, context={"divisor": 10})
         async with app.run_test(size=(100, 30)) as pilot:
             await app.workers.wait_for_complete()
             await pilot.pause()

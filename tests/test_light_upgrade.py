@@ -111,3 +111,35 @@ def test_every_sdk_command_is_recognized_by_the_light_launcher():
     from flowyml_light._commands import SDK_COMMANDS
 
     assert set(cli.commands) == SDK_COMMANDS | {"run", "inspect"}
+
+
+def test_promoted_autodiscovery_uses_the_same_context_and_cache(tmp_path, monkeypatch):
+    from flowyml import Context
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FLOWYML_SERVER_URL", "http://127.0.0.1:1")
+    assert Context is light.Context
+
+    @light.step(cache=True, condition=lambda enabled: enabled and light.current_context().allowed)
+    def score(samples, gain, /):
+        return sum(samples) * gain + light.current_context().bias
+
+    @light.step
+    def samples():
+        return [1, 2]
+
+    job = light.Pipeline.discover("promoted", context=Context(gain=2, bias=1, enabled=True, allowed=True))
+    sdk = Pipeline.from_light(
+        job,
+        context={"samples": "shadow"},
+        enable_checkpointing=False,
+        enable_experiment_tracking=False,
+    )
+    for overrides, hit in [({}, False), ({"gain": 4}, False), ({"gain": 4}, True), ({}, True)]:
+        result = sdk.run(context=overrides, auto_start_ui=False)
+        assert result.success, result.summary()
+        assert result.outputs["score"] == job.run(context=overrides, cache_dir=None)["score"]
+        assert result.step_results["score"].cached == hit
+    assert sdk.run(context={"enabled": False}, auto_start_ui=False).step_results["score"].skipped
+    with pytest.raises(RuntimeError):
+        light.current_context()

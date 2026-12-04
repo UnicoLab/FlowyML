@@ -198,6 +198,10 @@ class Pipeline:
             return VersionedPipeline(name=name, version=version, **vp_kwargs)
         return super().__new__(cls)
 
+    def __getnewargs__(self):
+        # Shallow execution copies share stores and construct an ordinary pipeline with the same name.
+        return (self.name,)
+
     def __init__(
         self,
         name: str,
@@ -504,12 +508,19 @@ class Pipeline:
     def from_light(cls, definition, **options) -> "Pipeline":
         """Use an existing local graph with SDK stores, tracking and execution options."""
         from flowyml_light import Pipeline as LightPipeline
+        from flowyml_light._context import run_context
         from flowyml.core.light_step import LightSDKStep
 
         if not isinstance(definition, LightPipeline):
             raise TypeError("from_light expects a flowyml_light.Pipeline")
         name = options.pop("name", definition.name)
-        pipeline = cls.from_steps(*(LightSDKStep(item, name) for item in definition.steps), name=name, **options)
+        options["context"] = run_context(definition.context, options.get("context"))
+        artifacts = {port.name for port in definition.inputs} | set(definition.dag.asset_producers)
+        pipeline = cls.from_steps(
+            *(LightSDKStep(item, name, artifacts) for item in definition.steps),
+            name=name,
+            **options,
+        )
         pipeline._light_definition = definition
         return pipeline
 
@@ -756,7 +767,15 @@ class Pipeline:
         run_id = requested_id or str(uuid.uuid4())
         light = getattr(self, "_light_definition", None)
         if light is not None and not dry_run:
+            from copy import copy
+            from flowyml_light._context import run_context
+
             inputs = light.input_values(inputs)
+            # SDK runs attach mutable execution state. Give each promoted Light invocation its own context.
+            self = copy(self)
+            self.context = run_context(self.context, context)
+            if isinstance(context, Context):
+                context = context.to_dict()
 
         resolved = None
         definition = self._stack_definition

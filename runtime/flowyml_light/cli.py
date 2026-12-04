@@ -62,7 +62,7 @@ def _parser():
     sdk = run.add_argument_group("SDK execution")
     sdk.add_argument("--stack", help="Stack name or URI")
     sdk.add_argument("--env", help="Named environment from flowyml.yaml")
-    sdk.add_argument("-c", "--context", action="append", default=[], metavar="KEY=VALUE")
+    run.add_argument("-c", "--context", action="append", default=[], metavar="KEY=VALUE")
     sdk.add_argument("--debug", action="store_true", help="Enable SDK debug mode")
     sdk.add_argument("--retry", type=int, help="Maximum orchestrator attempts")
     sdk.add_argument(
@@ -120,8 +120,14 @@ def main(argv=None):
         ) as exc:
             parser.error(str(exc))
         if isinstance(job, Pipeline):
+            overrides = {}
             if args.command == "run":
-                if args.stack or args.env or args.context or args.debug or args.retry is not None or args.follow:
+                for entry in args.context:
+                    key, separator, value = entry.partition("=")
+                    if not separator or not key.strip():
+                        parser.error("Use --context KEY=VALUE with a nonempty key.")
+                    overrides[key] = value
+                if args.stack or args.env or args.debug or args.retry is not None or args.follow:
                     parser.error(
                         f"SDK execution options require a tracked pipeline. Install with {SDK_INSTALL} and use Pipeline.from_light(job).",
                     )
@@ -134,7 +140,7 @@ def main(argv=None):
                 print(job.describe())
                 return 0
             cache_dir = args.cache_dir if args.cache_dir is not None else Path(".flowyml-light/cache")
-            result = job.run(inputs, cache_dir=None if args.no_cache else cache_dir, tui=args.tui)
+            result = job.run(inputs, cache_dir=None if args.no_cache else cache_dir, tui=args.tui, context=overrides)
             print(result.summary())
             return 0
 

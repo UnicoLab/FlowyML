@@ -136,6 +136,8 @@ lineage = catalog.get_lineage(model_id)  # Full parent→child graph
 | Basic plus a framework or provider | `python -m pip install "flowyml[pytorch]"` or `python -m pip install "flowyml[tensorflow,azure]"` |
 | Basic with all supported integration extras | `python -m pip install "flowyml[all]"` |
 
+With Light, `Pipeline("training", auto_discover=True, context=Context(epochs=5))` builds the DAG from visible decorated steps. Artifact names wire steps together and matching configuration parameters come from context.
+
 Both installs use `flowyml inspect`, `flowyml run`, and `python -m flowyml`. A local job keeps its imports, command line, and cache when you add Basic. The explicit `flowyml[basic]` spelling is equivalent to plain `flowyml`. [Run and upgrade a local job](light/README.md)
 
 If you already use an older all-in-one FlowyML release, follow the [one-time upgrade instructions](docs/INSTALLATION.md#upgrading-an-older-all-in-one-install).

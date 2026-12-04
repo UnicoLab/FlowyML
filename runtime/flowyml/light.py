@@ -2,6 +2,7 @@
 
 from flowyml_light import (
     Artifact,
+    Context,
     Dataset,
     Metrics,
     Model,
@@ -9,11 +10,16 @@ from flowyml_light import (
     RunResult,
     Step,
     StepResult,
+    context,
+    current_context,
     step,
 )
 
 __all__ = [
     "Artifact",
+    "Context",
+    "context",
+    "current_context",
     "Dataset",
     "Metrics",
     "Model",

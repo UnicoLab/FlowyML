@@ -105,6 +105,9 @@ def graph(pipeline):
                 "outputs": list(node.outputs or []),
                 "dependencies": sorted(dag.edges.get(name, ())),
                 "portDetails": declared_ports((*step.inputs, *step.outputs)) if is_local_job(pipeline) else {},
+                "contextParams": step.context_parameters(pipeline.context.keys())
+                if hasattr(step, "context_parameters")
+                else [],
                 "group": getattr(step, "execution_group", None),
                 "cache": getattr(cache, "__name__", cache),
                 "resources": resources.to_dict() if hasattr(resources, "to_dict") else resources,

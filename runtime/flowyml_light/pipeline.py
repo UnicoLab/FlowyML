@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 import time
 import traceback
 from collections.abc import Mapping, Sequence
@@ -13,6 +14,7 @@ from typing import Any
 from . import _cache
 from ._deadline import deadline
 from ._planning import planning_active
+from ._context import Context, activated, run_context
 from .graph import DAG, Node
 from .step import Port, Ports, Step, artifact, get_registered_steps, ports
 
@@ -55,21 +57,36 @@ class RunResult:
 
 
 class Pipeline:
-    """An explicitly declared graph. Construction validates the wiring before execution."""
+    """Connect named artifacts and validate the graph before executing any functions."""
 
-    def __init__(self, name: str, steps: Sequence[Step], *, inputs: Ports = ()):
+    def __init__(
+        self,
+        name: str,
+        steps: Sequence[Step] | None = None,
+        *,
+        inputs: Ports = (),
+        context=None,
+        auto_discover: bool = True,
+    ):
         if not isinstance(name, str) or not name.strip():
             raise ValueError("A pipeline needs a nonempty name")
         self.name = name
-        self.steps = tuple(steps)
+        if steps is None and auto_discover:
+            steps = self._discover(name, sys._getframe(1))
+        if steps is None:
+            raise ValueError("Supply steps or enable auto_discover=True")
+        steps = tuple(steps)
+        if any(not isinstance(item, Step) for item in steps):
+            raise TypeError("Wrap each pipeline function with step() or @step")
+        self.context = context if isinstance(context, Context) else run_context(context)
         self.inputs = ports(inputs)
+        artifacts = {p.name for p in self.inputs} | {p.name for item in steps for p in item.outputs}
+        self.steps = tuple(item.for_pipeline(self.context.keys(), artifacts) for item in steps)
         self.dag = DAG()
         producers = {port.name: port for port in self.inputs}
         if len(producers) != len(self.inputs):
             raise ValueError(f"Pipeline {name!r} declares the same input more than once")
         for item in self.steps:
-            if not isinstance(item, Step):
-                raise TypeError("Wrap each pipeline function with step() or @step")
             if item.name in self.dag.nodes:
                 raise ValueError(f"Duplicate step name {item.name!r} in pipeline {name!r}")
             for port in item.outputs:
@@ -86,6 +103,12 @@ class Pipeline:
         if errors:
             raise ValueError(f"Invalid pipeline {name!r}: " + "\n".join(errors))
         for item in self.steps:
+            try:
+                item.arguments(dict.fromkeys(p.name for p in item.inputs), self.context.to_dict())
+            except TypeError as exc:
+                raise ValueError(
+                    f"Step {item.name!r} has an unbound parameter: {exc}. Declare an artifact or pipeline context value.",
+                ) from exc
             for port in item.inputs:
                 declaration = producers[port.name]
                 if "artifact" not in (port.kind, declaration.kind) and port.kind != declaration.kind:
@@ -101,15 +124,34 @@ class Pipeline:
         self._order = tuple(node.step for node in self.dag.topological_sort())
 
     @classmethod
-    def from_steps(cls, *steps: Step, name: str, inputs: Ports = ()) -> Pipeline:
-        return cls(name, steps, inputs=inputs)
+    def from_steps(cls, *steps: Step, name: str, inputs: Ports = (), context=None) -> Pipeline:
+        return cls(name, steps, inputs=inputs, context=context)
+
+    @staticmethod
+    def _discover(name: str, caller) -> list[Step]:
+        registered = get_registered_steps(name)
+        if any(item.tags.get("pipeline") == name for item in registered):
+            return registered
+        visible = {**caller.f_globals, **caller.f_locals}
+        steps = [
+            value
+            for value in visible.values()
+            if isinstance(value, Step)
+            and getattr(value, "discoverable", True)
+            and value.tags.get("pipeline") in (None, name)
+        ]
+        unique = list(dict.fromkeys([*registered, *steps]))
+        if not unique:
+            raise ValueError(f"No steps registered or visible for pipeline {name!r}")
+        return unique
 
     @classmethod
-    def discover(cls, name: str, *, inputs: Ports = ()) -> Pipeline:
-        steps = get_registered_steps(name)
-        if not steps:
-            raise ValueError(f"No steps registered for pipeline {name!r}")
-        return cls(name, steps, inputs=inputs)
+    def discover(cls, name: str, *, inputs: Ports = (), context=None) -> Pipeline:
+        return cls(name, cls._discover(name, sys._getframe(1)), inputs=inputs, context=context)
+
+    def build(self) -> DAG:
+        """Return the validated dependency graph without executing a step."""
+        return self.dag
 
     def describe(self) -> str:
         """Return the execution order, dependencies, and named ports without running the job."""
@@ -120,6 +162,13 @@ class Pipeline:
             python_type = f" ({port.python_type.__name__})" if port.python_type is not None else ""
             description = f" — {port.description}" if port.description else ""
             lines.append(f"  {port.name} · {port.kind}{python_type}{description}")
+        keys = self.context.keys()
+        if keys:
+            lines.extend(["", "Context"])
+            for item in self._order:
+                params = item.context_parameters(keys)
+                if params:
+                    lines.append(f"  {item.name} ← {', '.join(params)}")
         return "\n".join(lines)
 
     def input_values(self, inputs: Mapping[Port, Any] | None = None) -> dict[str, Any]:
@@ -149,25 +198,29 @@ class Pipeline:
         *,
         cache_dir: str | Path | None = Path(".flowyml-light") / "cache",
         tui: bool = False,
+        context=None,
         on_event=None,
     ) -> RunResult:
         """Run in the calling thread. Only steps marked cache=True may write cache files."""
         if planning_active():
             raise ValueError(f"Pipeline {self.name!r} started a run during validation")
         values = self.input_values(inputs)
-        result = RunResult({}, {})
+        active = run_context(self.context, context)
         if tui:
             from .terminal import run_with_display
 
-            return run_with_display(self, values, cache_dir, on_event)
-        for item in self._order:
-            outcome, outputs = self._run_step(item, values, cache_dir, on_event)
-            values.update(outputs)
-            result.outputs.update(outputs)
-            result.step_results[item.name] = outcome
+            return run_with_display(self, values, cache_dir, on_event, context=active)
+        result = RunResult({}, {})
+        with activated(active):
+            for item in self._order:
+                outcome, outputs = self._run_step(item, values, cache_dir, on_event, active)
+                values.update(outputs)
+                result.outputs.update(outputs)
+                result.step_results[item.name] = outcome
         return result
 
-    def _run_step(self, item, values, cache_dir, on_event):
+    def _run_step(self, item, values, cache_dir, on_event, active):
+        params = active.to_dict()
         start = time.perf_counter()
         attempt = 0
 
@@ -190,10 +243,10 @@ class Pipeline:
                 return emit("skipped", "Upstream step skipped " + ", ".join(missing)), {}
             for port in item.inputs:
                 port.check(values[port.name], f"Step {item.name!r}")
-            if not item.should_run(values):
+            if not item.should_run(values, params):
                 return emit("skipped", "Condition evaluated to false"), {}
-            arguments = item.arguments(values)
-            key = _cache.cache_key(self.name, item, values) if item.cache and cache_dir is not None else None
+            arguments = item.arguments(values, params)
+            key = _cache.cache_key(self.name, item, values, params) if item.cache and cache_dir is not None else None
             outputs = _cache.load(cache_dir, key, item.outputs) if key else None
             if outputs is not None:
                 return emit("cached", outputs=outputs), outputs

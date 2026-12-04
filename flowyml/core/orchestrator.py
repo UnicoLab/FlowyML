@@ -316,7 +316,7 @@ class LocalOrchestrator(Orchestrator):
                     return result
 
                 # Get all context parameters for this step (to allow conditions to access any of them)
-                context_params = pipeline.context.to_dict()
+                context_params = step.context_arguments(pipeline.context, include_all=True)
 
                 # Update display - step starting
                 if hasattr(pipeline, "_display") and pipeline._display:
@@ -789,7 +789,7 @@ class LocalOrchestrator(Orchestrator):
                 assigned_params.add(param.name)
 
         # Get context parameters
-        context_params = pipeline.context.inject_params(step.func)
+        context_params = step.context_arguments(pipeline.context)
 
         # Update display
         if hasattr(pipeline, "_display") and pipeline._display:

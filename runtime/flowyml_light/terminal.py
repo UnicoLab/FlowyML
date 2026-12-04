@@ -4,7 +4,7 @@ import os
 import sys
 
 
-def run_with_display(job, inputs, cache_dir, on_event=None):
+def run_with_display(job, inputs, cache_dir, on_event=None, *, context=None):
     interactive = (
         sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty() and os.environ.get("TERM") != "dumb"
     )
@@ -19,7 +19,7 @@ def run_with_display(job, inputs, cache_dir, on_event=None):
                 file=sys.stderr,
             )
         else:
-            app = JobApp(job, inputs, cache_dir, on_event)
+            app = JobApp(job, inputs, cache_dir, on_event, context=context)
             app.run()
             if app.failure is not None:
                 raise app.failure
@@ -38,4 +38,4 @@ def run_with_display(job, inputs, cache_dir, on_event=None):
         if on_event:
             on_event(event)
 
-    return job.run(inputs, cache_dir=cache_dir, on_event=show)
+    return job.run(inputs, cache_dir=cache_dir, on_event=show, context=context)

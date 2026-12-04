@@ -33,13 +33,16 @@ def cache_key(pipeline, step, values, context=None):
         return None
     try:
         if callable(step.cache):
-            fingerprint = step.cache(dict(step.arguments(values).arguments), context or {})
+            fingerprint = step.cache(dict(step.arguments(values, context).arguments), context or {})
             if not isinstance(fingerprint, str):
                 raise TypeError("A custom cache key function must return a string")
         else:
             encoded = {p.name: p.encode(values[p.name]) if p.encode else values[p.name] for p in step.inputs}
-            arguments = step.arguments(encoded)
+            arguments = step.arguments(encoded, context)
             fingerprint = [list(arguments.args), arguments.kwargs]
+            if context:
+                # A nested helper may read any key through current_context().
+                fingerprint.append(context)
         schemas = []
         for port in (*step.inputs, *step.outputs):
             codecs = []

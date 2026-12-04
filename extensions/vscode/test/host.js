@@ -128,6 +128,33 @@ async function run() {
             !vscode.window.tabGroups.all.flatMap((g) => g.tabs).some((t) => t.label.endsWith('· Live graph')),
         'plain Python to close the automatic graph'
     );
+    const lightPath = path.join(root, 'auto_light.py');
+    fs.writeFileSync(
+        lightPath,
+        [
+            'from flowyml.light import Context, Pipeline, step',
+            '@step',
+            'def score(samples, scale): return samples * scale',
+            '@step',
+            'def samples(): return 5',
+            'job = Pipeline("Auto scores", context=Context(scale=2))',
+        ].join('\n')
+    );
+    const lightUri = vscode.Uri.file(lightPath);
+    await vscode.window.showTextDocument(
+        await vscode.workspace.openTextDocument(lightUri),
+        vscode.ViewColumn.One
+    );
+    const discovered = await studioFrame(browser, 'Auto scores', 'preview');
+    assert.equal(await discovered.locator('.edge').count(), 1);
+    await discovered
+        .locator('.node')
+        .filter({ hasText: /^score/ })
+        .click();
+    const contextSection = discovered.locator('#detail section').filter({ hasText: 'Context parameters' });
+    assert.equal(await contextSection.locator('code').innerText(), 'scale');
+    assert.equal(await discovered.locator('#detail .trace-port').filter({ hasText: 'samples' }).count(), 1);
+    assert.ok(!vscode.languages.getDiagnostics(lightUri).some((d) => d.source === 'FlowyML graph'));
     const sourceEditor = await vscode.window.showTextDocument(
         await vscode.workspace.openTextDocument(uri),
         vscode.ViewColumn.One

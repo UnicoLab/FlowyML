@@ -267,7 +267,7 @@ class StepRunner:
 
     @staticmethod
     def _step_inputs(step, context, artifacts, store, input_stores) -> dict:
-        kwargs = context.inject_params(step.func)
+        kwargs = step.context_arguments(context)
         parameters = list(inspect.signature(step.func).parameters)
         for index, name in enumerate(step.inputs):
             if name not in artifacts:
