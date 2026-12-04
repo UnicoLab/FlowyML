@@ -247,7 +247,7 @@
   },
   "description": "Edit and run FlowyML notebooks, explore pipelines, visualize their DAGs and debug local steps.",
   "devDependencies": {
-    "@vscode/test-electron": "^2.5.2",
+    "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "4.1.1",
     "playwright-core": "^1.65.2"
   },
