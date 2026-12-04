@@ -124,7 +124,7 @@ def test_scoped_counts_and_ownership(api, project, run_ids, asset_ids, completed
     assert {r["run_id"] for r in get("runs/")["runs"]} == run_ids
     assert {a["artifact_id"] for a in get("assets/")["assets"]} == asset_ids
     assert get("assets/stats")["total_assets"] == len(asset_ids)
-    assert get("assets/search", q="")["total"] == len(asset_ids)
+    assert get("assets/search", q="Model")["total"] == len(asset_ids)
     assert get("assets/", limit=1)["assets"][0]["artifact_id"] == (
         "alpha-dataset" if project == ALPHA else "moved-asset"
     )
