@@ -177,10 +177,6 @@ flowyml vscode install
 
 For a local build, choose **Extensions → … → Install from VSIX** and select `flowyml-studio.vsix`. [Extension guide and build instructions](extensions/vscode/README.md)
 
-## Zed
-
-Install native FlowyML diagnostics, source navigation and snippets with `flowyml zed install --project .`. Open a Python pipeline in Zed to see the live Studio graph in your browser. Use the project tasks to run or debug a pipeline, follow worker logs, inspect artifacts in the dashboard, or open a FlowyML notebook. The SDK release includes the matching native extension and language server. [Zed setup and features](extensions/zed/README.md)
-
 ## 📚 Documentation
 
 ### Give a coding agent the FlowyML skill

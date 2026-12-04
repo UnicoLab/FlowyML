@@ -45,15 +45,12 @@ jobs:
           python -m pip install --upgrade pip
           # installing poetry
           pip install poetry
-          # disable venvs
-          poetry config virtualenvs.create false
-          # assuring we have all extras for testing as well
-          poetry install --with docs --no-interaction
+          poetry install --only main,docs --no-interaction
 
       - name: Install and Build
         shell: bash
         run: |
-          mkdocs build
+          poetry run mkdocs build
           echo "DOC GENERATED - OK!"
 
       - uses: actions/upload-artifact@v4

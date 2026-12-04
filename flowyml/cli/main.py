@@ -5,7 +5,6 @@ import rich_click as click
 from flowyml import __version__
 from flowyml_light._commands import COMMAND_GROUPS
 from flowyml.cli.vscode import vscode_cli
-from flowyml.cli.zed import zed_cli
 from flowyml.cli.rich_utils import recho
 from pathlib import Path
 from flowyml.utils.config import get_config
@@ -2693,7 +2692,6 @@ except ImportError:
 
 
 cli.add_command(vscode_cli)
-cli.add_command(zed_cli)
 
 
 if __name__ == "__main__":

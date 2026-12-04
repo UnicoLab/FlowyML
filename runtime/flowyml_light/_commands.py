@@ -9,7 +9,7 @@ COMMAND_GROUPS = (
         ("stack", "docker", "config", "cache", "db", "schedule", "policy", "stack-gov"),
     ),
     ("🚢 Serving & Deployment", ("deploy", "serve", "deployment")),
-    ("🌐 Services", ("ui", "zenml", "plugin", "vscode", "zed")),
+    ("🌐 Services", ("ui", "zenml", "plugin", "vscode")),
 )
 
 SDK_COMMANDS = {command for _, group in COMMAND_GROUPS for command in group} - {"run", "inspect"}

@@ -221,7 +221,6 @@ version_toml = [
     "pyproject.toml:tool.poetry.version",
     "runtime/pyproject.toml:project.version",
     "light/pyproject.toml:project.version",
-    "extensions/zed/extension.toml:version",
 ]
 assets = ["poetry.lock"]
 version_variables = [
