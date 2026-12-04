@@ -3,6 +3,7 @@ from pathlib import Path
 from subprocess import CalledProcessError
 from urllib.error import URLError
 
+from click import unstyle
 from click.testing import CliRunner
 
 from flowyml import __version__
@@ -23,7 +24,7 @@ def test_local_vsix_from_main_cli(tmp_path, monkeypatch):
     monkeypatch.setattr(vscode.subprocess, "run", install)
     result = CliRunner().invoke(cli, ["vscode", "install", "--code", str(executable), "--vsix", str(extension)])
     assert result.exit_code == 0, result.output
-    assert "installed" in result.output
+    assert "installed" in unstyle(result.output)
 
 
 def test_matching_release_download_and_cleanup(monkeypatch):
@@ -56,7 +57,7 @@ def test_download_failure_explains_local_install(monkeypatch):
     monkeypatch.setattr(vscode, "urlopen", offline)
     result = CliRunner().invoke(cli, ["vscode", "install"])
     assert result.exit_code != 0
-    assert "--vsix PATH" in result.output
+    assert "--vsix PATH" in unstyle(result.output)
 
 
 def test_editor_install_failure_is_reported(tmp_path, monkeypatch):
@@ -69,4 +70,4 @@ def test_editor_install_failure_is_reported(tmp_path, monkeypatch):
     monkeypatch.setattr(vscode.subprocess, "run", fail)
     result = CliRunner().invoke(cli, ["vscode", "install", "--vsix", str(file)])
     assert result.exit_code != 0
-    assert "could not install" in result.output
+    assert "could not install" in unstyle(result.output)
