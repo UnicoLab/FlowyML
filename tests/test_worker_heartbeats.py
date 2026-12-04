@@ -87,6 +87,8 @@ def test_old_attempt_cannot_repopulate_the_new_attempt(db_url, tmp_path, monkeyp
     path = "/runs/repeat/steps/train/heartbeat"
     with TestClient(app) as client:
         beat = {"step_name": "train", "run_start_time": old["start_time"], "metrics": {"memory_mb": 200}}
+        unknown = client.post("/runs/other-database/steps/train/heartbeat", json={**beat, "run_file_id": "private"})
+        assert unknown.status_code == 404
         assert client.post(path, json=beat).json() == {"action": "continue"}
         store.save_run("repeat", {**old, "status": "failed"})
         store.save_run("repeat", {**old, "start_time": "2025-03-02"})

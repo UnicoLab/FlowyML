@@ -316,7 +316,9 @@ def step_heartbeat(run_id: str, step_name: str, heartbeat: HeartbeatRequest, pro
     )
     if row is None:
         if heartbeat.run_start_time is not None or heartbeat.run_file_id is not None:
-            return {"action": "stop"}
+            current, _ = _find_run(run_id, project, summary_only=True)
+            if current is not None:
+                return {"action": "stop"}
         raise HTTPException(404, detail="Run not found")
     action = store.record_step_heartbeat(
         run_id,
