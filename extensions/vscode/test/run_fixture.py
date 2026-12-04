@@ -54,6 +54,7 @@ def main(status):
             {"memory_mb": 321.5, "cpu_percent": 37.5},
             "2026-03-10T10:00:00Z",
         )
+        store.save_metric(run_id, "validation_loss", 0.32, step=0)
         store.save_metric(run_id, "validation_loss", 0.155, step=1)
         store.save_artifact(
             "features-table",

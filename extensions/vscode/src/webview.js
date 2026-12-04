@@ -18,6 +18,8 @@ function setStudioPage(context, panel, page) {
     const media = vscode.Uri.joinPath(context.extensionUri, 'media');
     const web = panel.webview;
     const asset = (name) => web.asWebviewUri(vscode.Uri.joinPath(media, name)).toString();
+    const mode =
+        vscode.workspace.getConfiguration('flowyml').get('graphView') === 'artifacts' ? 'artifacts' : 'steps';
     const nonce = crypto.randomBytes(18).toString('hex');
     const icons = fs.readFileSync(context.asAbsolutePath('media/icons.html'), 'utf8');
     const body = fs.readFileSync(context.asAbsolutePath('media/' + page + '.html'), 'utf8');
@@ -32,10 +34,19 @@ function setStudioPage(context, panel, page) {
             nonce +
             '\'">',
         '<link rel="stylesheet" href="' + asset('studio.css') + '">',
-        '<link rel="stylesheet" href="' + asset(page + '.css') + '"></head><body>',
+        '<link rel="stylesheet" href="' + asset(page + '.css') + '">',
+        '<link rel="stylesheet" href="' +
+            asset('artifactProfile.css') +
+            '"></head><body data-graph-mode="' +
+            mode +
+            '">',
         icons,
         body,
         '<script nonce="' + nonce + '" src="' + asset('display.js') + '"></script>',
+        '<script nonce="' + nonce + '" src="' + asset('artifactProfile.js') + '"></script>',
+        page === 'graph'
+            ? '<script nonce="' + nonce + '" src="' + asset('artifactGraph.js') + '"></script>'
+            : '',
         '<script nonce="' + nonce + '" src="' + asset(page + '.js') + '"></script></body></html>',
     ].join('');
 }

@@ -5,38 +5,39 @@ const shown = (v) => (v == null ? '' : typeof v === 'object' ? JSON.stringify(v)
 const available = (pairs) =>
     pairs.filter(([, v]) => v !== null && v !== undefined && v !== '').map(([key, v]) => [key, shown(v)]);
 
+function sampledSeries(name, axis, coordinates, values) {
+    const hasAxis =
+        Array.isArray(coordinates) && coordinates.length === values.length && coordinates.every(numeric);
+    let segment = 0;
+    const points = [];
+    values.forEach((value, i) => {
+        if (numeric(value)) points.push({ x: hasAxis ? coordinates[i] : i + 1, y: value, segment });
+        else segment++;
+    });
+    if (!points.length) return undefined;
+    // Bound the SVG size while retaining each bucket's extrema, including short-lived spikes.
+    const stride = Math.ceil(points.length / 120);
+    const plot = [];
+    for (let i = 0; i < points.length; i += stride) {
+        const bucket = points.slice(i, i + stride);
+        let low = 0,
+            high = 0;
+        bucket.forEach((p, j) => {
+            if (p.y < bucket[low].y) low = j;
+            if (p.y > bucket[high].y) high = j;
+        });
+        for (const j of [...new Set([0, low, high, bucket.length - 1])].sort((a, b) => a - b))
+            plot.push(bucket[j]);
+    }
+    return { name, axis: hasAxis ? axis : 'Observation', points: plot, count: points.length };
+}
 function trainingCurves(history) {
     const epochs = Array.isArray(history?.epochs) ? history.epochs : history?.epoch;
-    const series = [];
-    for (const [name, values] of Object.entries(object(history))) {
-        if (['epoch', 'epochs'].includes(name) || !Array.isArray(values)) continue;
-        const hasEpochs = Array.isArray(epochs) && epochs.length === values.length && epochs.every(numeric);
-        let segment = 0;
-        const points = [];
-        values.forEach((value, i) => {
-            if (numeric(value)) points.push({ x: hasEpochs ? epochs[i] : i + 1, y: value, segment });
-            else segment++;
-        });
-        if (!points.length) continue;
-        // Bound the SVG size while retaining each bucket's extrema, including short-lived spikes.
-        const stride = Math.ceil(points.length / 120);
-        const plot = [];
-        for (let i = 0; i < points.length; i += stride) {
-            const bucket = points.slice(i, i + stride);
-            let low = 0,
-                high = 0;
-            bucket.forEach((p, j) => {
-                if (p.y < bucket[low].y) low = j;
-                if (p.y > bucket[high].y) high = j;
-            });
-            for (const j of [...new Set([0, low, high, bucket.length - 1])].sort((a, b) => a - b))
-                plot.push(bucket[j]);
-        }
-        series.push({ name, axis: hasEpochs ? 'Epoch' : 'Observation', points: plot, count: points.length });
-    }
-    return series;
+    return Object.entries(object(history))
+        .filter(([name, values]) => !['epoch', 'epochs'].includes(name) && Array.isArray(values))
+        .map(([name, values]) => sampledSeries(name, 'Epoch', epochs, values))
+        .filter(Boolean);
 }
-
 function describeArtifact(asset, index) {
     const a = object(asset);
     const props = { ...object(a.metadata?.properties), ...object(a.properties) };
@@ -125,4 +126,4 @@ function performance(step) {
         ['Requested GPU', req.gpu],
     ]);
 }
-module.exports = { describeArtifact, performance, trainingCurves };
+module.exports = { describeArtifact, performance, trainingCurves, sampledSeries };

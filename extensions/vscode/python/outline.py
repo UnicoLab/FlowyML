@@ -29,7 +29,7 @@ def assets(value):
     return [item for item in value if isinstance(item, str)] if isinstance(value, (list, tuple)) else []
 
 
-def outline(source):
+def outline(source, *, resolve_port=None, exported_ports=None):
     source = source.lstrip("\ufeff")
     has_header = any(line.startswith("# /// flowyml-notebook") for line in source.split("\n", 3)[:3])
     has_marker = re.search(r'^# %%(?:[ \t]+(?:\[(?:code|markdown|sql)\]|id=|")|[ \t]*\r?$)', source, re.MULTILINE)
@@ -58,27 +58,46 @@ def outline(source):
     def ports(expr, known):
         """Read a Light port declaration using only literals and earlier local declarations."""
         if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-            return [expr.value], False
-        if isinstance(expr, ast.Name):
-            return known.get(expr.id, ([], True))
+            return [expr.value], False, {}
+        if isinstance(expr, (ast.Name, ast.Attribute)):
+            ref = dotted(expr)
+            port = known.get(ref)
+            if port is None and resolve_port and ref:
+                port = resolve_port(ref)
+            return port if port is not None else ([], True, {})
         if isinstance(expr, ast.Call) and api(expr.func) in {
             "flowyml.light.Artifact",
             "flowyml.light.Dataset",
             "flowyml.light.Model",
             "flowyml.light.Metrics",
         }:
-            name = expr.args[0] if expr.args else next((kw.value for kw in expr.keywords if kw.arg == "name"), None)
-            value = literal(name)
-            return ([value], False) if isinstance(value, str) else ([], True)
+            keywords = {kw.arg: kw.value for kw in expr.keywords}
+            name = literal(expr.args[0] if expr.args else keywords.get("name"))
+            if not isinstance(name, str):
+                return [], True, {}
+            annotation = expr.args[1] if len(expr.args) > 1 else keywords.get("python_type")
+            description = literal(expr.args[2] if len(expr.args) > 2 else keywords.get("description"), "")
+            return (
+                [name],
+                False,
+                {
+                    name: {
+                        "type": api(expr.func).split(".")[-1],
+                        "pythonType": ast.unparse(annotation) if annotation is not None else "",
+                        "description": description if isinstance(description, str) else "",
+                    },
+                },
+            )
         if isinstance(expr, (ast.List, ast.Tuple, ast.Dict)):
             elements = expr.values if isinstance(expr, ast.Dict) else expr.elts  # noqa: PD011 - AST fields
-            names, dynamic = [], False
+            names, dynamic, details = [], False, {}
             for element in elements:
-                values, unknown = ports(element, known)
+                values, unknown, declared = ports(element, known)
+                details.update(declared)
                 names.extend(values)
                 dynamic |= unknown
-            return names, dynamic
-        return [], True
+            return names, dynamic, details
+        return [], True, {}
 
     def declaration(call, known):
         if not isinstance(call, ast.Call):
@@ -93,7 +112,9 @@ def outline(source):
             info = {"name": literal(key, "")}
             if name.startswith("flowyml.light."):
                 expr = next((kw.value for kw in call.keywords if kw.arg == "inputs"), None)
-                info["inputs"], info["dynamicInputs"] = ports(expr, known) if expr else ([], False)
+                info["inputs"], info["dynamicInputs"], info["portDetails"] = (
+                    ports(expr, known) if expr else ([], False, {})
+                )
                 info["light"] = True
             return info
         if isinstance(call.func, ast.Attribute) and call.func.attr in (
@@ -140,6 +161,7 @@ def outline(source):
                     inputs, outputs = assets(args.get("inputs")), assets(args.get("outputs"))
                     light = api(func) == "flowyml.light.step"
                     dynamic = any(key in args and args[key] is None for key in ("inputs", "outputs"))
+                    in_details, out_details = {}, {}
                     if light:
                         values = (
                             {
@@ -160,9 +182,9 @@ def outline(source):
                         inputs, unknown_in = ([p.arg for p in required], False)
                         outputs, unknown_out = [name], False
                         if "inputs" in values:
-                            inputs, unknown_in = ports(values["inputs"], known)
+                            inputs, unknown_in, in_details = ports(values["inputs"], known)
                         if "outputs" in values:
-                            outputs, unknown_out = ports(values["outputs"], known)
+                            outputs, unknown_out, out_details = ports(values["outputs"], known)
                         dynamic = unknown_in or unknown_out or None in values
 
                     steps.append(
@@ -174,6 +196,7 @@ def outline(source):
                             "end": node.end_lineno - 1,
                             "inputs": inputs,
                             "outputs": outputs,
+                            "portDetails": {**in_details, **out_details},
                             "group": args.get("execution_group"),
                             "cache": args.get("cache", False if light else "code_hash"),
                             "resources": args.get("resources"),
@@ -206,7 +229,9 @@ def outline(source):
                         break
         return variables, known
 
-    visit(tree.body)
+    _, module_ports = visit(tree.body)
+    if exported_ports is not None:
+        exported_ports.update({symbol: port for symbol, port in module_ports.items() if port[0] and not port[1]})
     if has_marker and not pipelines and not steps:
         return {"notebook": True, "steps": [], "pipelines": []}
     if steps or pipelines:

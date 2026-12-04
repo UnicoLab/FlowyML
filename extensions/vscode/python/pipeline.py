@@ -67,6 +67,17 @@ def load_target(filename, symbol):
     return target
 
 
+def declared_ports(ports):
+    return {
+        p.name: {
+            "type": p.kind.capitalize(),
+            "pythonType": getattr(p.python_type, "__name__", ""),
+            "description": p.description,
+        }
+        for p in ports
+    }
+
+
 def graph(pipeline):
     errors = []
     with planning():
@@ -93,6 +104,7 @@ def graph(pipeline):
                 "inputs": list(node.inputs or []),
                 "outputs": list(node.outputs or []),
                 "dependencies": sorted(dag.edges.get(name, ())),
+                "portDetails": declared_ports((*step.inputs, *step.outputs)) if is_local_job(pipeline) else {},
                 "group": getattr(step, "execution_group", None),
                 "cache": getattr(cache, "__name__", cache),
                 "resources": resources.to_dict() if hasattr(resources, "to_dict") else resources,
@@ -100,7 +112,14 @@ def graph(pipeline):
                 "line": max(0, (line or 1) - 1),
             },
         )
-    return {"name": pipeline.name, "nodes": nodes, "errors": errors}
+    pipeline_ports = declared_ports(pipeline.inputs) if is_local_job(pipeline) else {}
+    return {
+        "name": pipeline.name,
+        "nodes": nodes,
+        "errors": errors,
+        "pipelineInputs": list(pipeline_ports),
+        "portDetails": pipeline_ports,
+    }
 
 
 def main():

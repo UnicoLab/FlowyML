@@ -8,6 +8,10 @@
 </header>
 <div class="feedback"><div id="errors" class="alert" role="alert"></div><details id="checks" hidden><summary id="check-count"></summary><ul id="check-list"></ul></details></div>
 <div class="tools" aria-label="Graph controls">
+    <div class="graph-modes" role="group" aria-label="Graph view">
+        <button id="mode-steps" class="quiet" type="button" aria-label="Step graph" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#i-graph"/></svg><span>Steps</span></button>
+        <button id="mode-artifacts" class="quiet" type="button" aria-label="Artifact graph" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-output"/></svg><span>Artifacts</span></button>
+    </div>
     <div class="find"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
         <input id="find" type="search" aria-label="Find a node or asset" placeholder="Find a step or asset" autocomplete="off" spellcheck="false">
         <span id="matches" class="count" aria-live="polite"></span>

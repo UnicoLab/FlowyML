@@ -1,5 +1,5 @@
 'use strict';
-const { describeArtifact, performance } = require('./inspection');
+const { describeArtifact, performance, sampledSeries } = require('./inspection');
 const text = (value) =>
     value == null ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
 const finite = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : null);
@@ -38,14 +38,23 @@ function metrics(summary, history) {
     const rows = new Map(
         Object.entries(summary || {}).map(([name, value]) => [name, { name, summary: text(value) }])
     );
+    const observations = new Map();
     // The SDK returns history by observation step and insertion order within each step.
     for (const point of Array.isArray(history) ? history : []) {
         if (!point?.name) continue;
         const row = rows.get(point.name) || { name: point.name };
+        let series = observations.get(point.name);
+        if (!series) observations.set(point.name, (series = { steps: [], values: [] }));
+        series.steps.push(point.step);
+        series.values.push(point.value);
         row.latest = text(point.value);
         row.step = point.step;
         row.samples = (row.samples || 0) + 1;
         rows.set(point.name, row);
+    }
+    for (const [name, series] of observations) {
+        const trend = sampledSeries(name, 'Step', series.steps, series.values);
+        if (trend) rows.get(name).trend = trend;
     }
     return [...rows.values()];
 }
@@ -109,6 +118,7 @@ function recordedGraph(dag, model) {
         name: model.title,
         unit: 'step',
         execution: true,
+        artifacts: model.artifacts,
         runStatus: model.status,
         errors: [],
         nodes: [...nodes.values()].map((n) => ({ ...n, dependencies: [...parents.get(n.name)] })),

@@ -111,6 +111,20 @@
           "scope": "resource",
           "type": "boolean"
         },
+        "flowyml.graphView": {
+          "default": "steps",
+          "description": "Choose the starting view for new pipeline and notebook DAGs.",
+          "enum": [
+            "steps",
+            "artifacts"
+          ],
+          "enumDescriptions": [
+            "Show steps and named connections.",
+            "Show each artifact or notebook variable between its writer and readers."
+          ],
+          "scope": "window",
+          "type": "string"
+        },
         "flowyml.pythonPath": {
           "default": "",
           "description": "Python executable for this workspace folder. Defaults to the selected Python environment, then .venv, then Python on PATH.",
@@ -279,7 +293,7 @@
   "scripts": {
     "package": "vsce package --no-dependencies --baseContentUrl https://github.com/UnicoLab/FlowyML/blob/main/extensions/vscode --baseImagesUrl https://raw.githubusercontent.com/UnicoLab/FlowyML/main/extensions/vscode --out dist/flowyml-studio.vsix",
     "prepackage": "node -e \"require('node:fs').mkdirSync('dist', {recursive:true})\"",
-    "test": "node --test test/format.test.js test/run-model.test.js && node test/python-tests.js",
+    "test": "node --test test/format.test.js test/run-model.test.js test/artifact-graph.test.js && node test/python-tests.js",
     "test:host": "node test/launch-host.js"
   },
   "version": "2.2.0"

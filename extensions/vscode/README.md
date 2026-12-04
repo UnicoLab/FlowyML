@@ -42,6 +42,12 @@ The automatic preview recognizes local FlowyML Light artifact declarations, incl
 
 Select a step or cell to see the asset or variable names on its incoming and outgoing connections. The inspector pairs each neighbor with the full names it produces or consumes. Click an upstream or downstream name, or use the arrow keys on a selected node. The layout can switch to top-down in a narrow editor so branching graphs keep readable labels.
 
+Choose **Artifacts** to see a pipeline’s outputs as selectable nodes between their producers and consumers. In a notebook, the same control is labeled **Variables** and follows the actual writer of each read. Click a single-artifact wire or an input or output in the step inspector to trace it directly. **Fit artifact path** centers its producer and consumers. Pipeline inputs, unconnected inputs and final outputs have distinct labels.
+
+Select a dataset, model, or metrics artifact to inspect its declared Python type and description. In a recorded execution, the same pane shows the stored artifact’s path, size, model architecture, training curves and dataset column statistics when available. Hover over a curve to read a sample. Click to pin it, use the arrow keys to step through samples, and press Escape to return to the latest observation. The Metrics tab uses the same controls for run metrics. Filter the dataset profile by column name or type, click a heading to sort, and select a column to inspect its range, mean and median when recorded. Choose **Open in run overview** for the full execution record. To start every new graph in artifact view, set `flowyml.graphView` to `artifacts`.
+
+![Selecting a model in the artifact DAG highlights its producing and consuming steps](screenshots/artifact-lineage.png)
+
 Search by step, cell, input, or output. **Enter** and **Shift+Enter** cycle through matches. **Fit graph** brings all nodes into view. Zoom in and drag the canvas or click the minimap to explore a larger graph. The motion control pauses the animated connections. Studio also follows reduced-motion and high-contrast preferences.
 
 ![A selected step, its incoming and outgoing connections, and the dependency inspector](screenshots/pipeline-dag.png)

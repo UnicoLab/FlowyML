@@ -4,6 +4,8 @@ const get = (id) => document.getElementById(id);
 const ns = 'http://www.w3.org/2000/svg';
 const saved = vscode.getState()?.graphUI || {};
 const card = { width: 196, height: 64, dx: 260, dy: 94, pad: 26 };
+let artifactMode = saved.artifactMode ?? document.body.dataset.graphMode === 'artifacts',
+    artifactView;
 let graph,
     rows = [],
     byId = new Map(),
@@ -43,6 +45,7 @@ function glyph(name) {
     return icon;
 }
 function roleOf(row) {
+    if (row.node.artifact) return 'artifact';
     if (!row.parents.length && row.children.length) return 'source';
     if (row.parents.length > 1) return 'merge';
     if (!row.children.length && row.parents.length) return 'output';
@@ -91,7 +94,7 @@ updateMotion();
 function remember() {
     vscode.setState({
         ...vscode.getState(),
-        graphUI: { selected, zoom, fitting, pauseMotion, query: get('find').value },
+        graphUI: { artifactMode, selected, zoom, fitting, pauseMotion, query: get('find').value },
     });
 }
 
@@ -133,7 +136,124 @@ function reveal(row) {
         move(rect.top, rect.bottom, bounds.top + 8, bounds.bottom - 8)
     );
 }
+function artifactStyle(type) {
+    const kind = String(type).toLowerCase();
+    return ['dataset', 'model', 'metrics', 'variable'].includes(kind) ? kind : 'artifact';
+}
+function artifactIcon(kind) {
+    return { dataset: 'source', model: 'model', metrics: 'activity', variable: 'step' }[kind] || 'output';
+}
+function relatedSteps(title, neighbors) {
+    if (!neighbors.length) return null;
+    const section = el('section'),
+        list = el('ul', undefined, 'peers');
+    section.append(el('h3', title), list);
+    for (const neighbor of neighbors) {
+        const item = el('li'),
+            button = el('button', neighbor.node.label || neighbor.node.name);
+        button.dataset.peer = neighbor.node.name;
+        button.onclick = () => select(neighbor, { focus: true, reveal: true });
+        item.append(button);
+        list.append(item);
+    }
+    return section;
+}
+function fitLineage(row) {
+    const path = [row, ...row.parents, ...row.children];
+    const left = Math.min(...path.map((n) => n.x)),
+        top = Math.min(...path.map((n) => n.y));
+    const right = Math.max(...path.map((n) => n.x + card.width)),
+        bottom = Math.max(...path.map((n) => n.y + card.height));
+    const canvas = get('canvas');
+    setZoom(
+        Math.max(
+            0.1,
+            Math.min(
+                1.35,
+                canvas.clientWidth / (right - left + 36),
+                canvas.clientHeight / (bottom - top + 36)
+            )
+        )
+    );
+    centerAt((right + left) / 2, (top + bottom) / 2);
+}
+function artifactDetail(row) {
+    const a = row.node.artifact,
+        pane = get('detail'),
+        head = el('header');
+    pane.dataset.role = 'artifact';
+    pane.dataset.kind = artifactStyle(a.type);
+    delete pane.dataset.state;
+    const kind = el('span', undefined, 'node-kind');
+    kind.append(glyph(artifactIcon(pane.dataset.kind)), document.createTextNode(a.type));
+    head.append(kind, el('h2', row.node.label));
+    if (a.declared?.description) head.append(el('p', a.declared.description));
+    if (a.declared?.pythonType) head.append(el('code', a.declared.pythonType, 'artifact-type'));
+    const fitPath = el('button', 'Fit artifact path', 'quiet');
+    fitPath.prepend(glyph('fit'));
+    fitPath.dataset.action = 'fit-artifact';
+    fitPath.onclick = () => fitLineage(row);
+    head.append(fitPath);
+    pane.replaceChildren(head);
+    if (!row.parents.length)
+        pane.append(
+            el(
+                'p',
+                a.origin === 'input'
+                    ? 'Supplied by the pipeline caller.'
+                    : a.candidates.length > 1
+                      ? 'Multiple steps declare this name. The producer is ambiguous.'
+                      : graph.unit === 'cell'
+                        ? 'No earlier cell in this graph provides this variable.'
+                        : 'No producer is visible in this graph.',
+                'muted origin-note'
+            )
+        );
+    for (const section of [
+        relatedSteps('Produced by', row.parents),
+        relatedSteps('Consumed by', row.children),
+    ])
+        if (section) pane.append(section);
+    if (!row.children.length && row.parents.length)
+        pane.append(el('p', 'Final output · no downstream consumer in this graph.', 'muted origin-note'));
+    for (const record of a.records) {
+        const section = el('section', undefined, 'inline-profile');
+        section.append(el('h3', record.name));
+        if (record.path || record.size != null)
+            section.append(
+                el('p', [record.path, size(record.size)].filter(Boolean).join(' · '), 'muted record-path')
+            );
+        const profile = el('div', undefined, 'asset-detail');
+        appendArtifactProfile(profile, record);
+        const open = el('button', 'Open in run overview', 'quiet asset-link');
+        open.dataset.action = 'open:' + record.key;
+        open.onclick = () => vscode.postMessage({ action: 'artifact', key: record.key });
+        section.append(profile, open);
+        pane.append(section);
+    }
+}
+function setMode(expanded, target) {
+    if (!graph) return;
+    if (!expanded && byId.get(selected)?.node.artifact) {
+        const row = byId.get(selected);
+        selected = row.parents[0]?.node.name || row.children[0]?.node.name;
+    }
+    artifactMode = expanded;
+    if (target) selected = target;
+    render(graph);
+    const current = byId.get(selected);
+    if (current) reveal(current);
+}
+function tracePort(node, direction, name) {
+    const target = artifactView.ports.get(node.name)?.[direction].get(name);
+    if (target) setMode(true, target);
+}
 function detail(row) {
+    if (row.node.artifact) {
+        artifactDetail(row);
+        return;
+    }
+    delete get('detail').dataset.kind;
     const node = row.node,
         head = el('header');
     const role = el('span', undefined, 'node-kind');
@@ -223,24 +343,30 @@ function detail(row) {
             const item = el('li');
             if (peers) {
                 const button = el('button', value.node.label || value.node.name);
-                if (graph.execution) button.append(el('small', statusLabel(value.node.status), 'peer-state'));
+                if (graph.execution && value.node.status)
+                    button.append(el('small', statusLabel(value.node.status), 'peer-state'));
                 button.dataset.peer = value.node.name;
                 button.onclick = () => select(value, { reveal: true, focus: true });
                 item.append(button);
                 const assets = title === 'Upstream' ? sharedAssets(value, row) : sharedAssets(row, value);
                 if (assets.length) item.append(el('code', assets.join(' · '), 'connection-names'));
             } else {
+                const trace = el('button', value, 'trace-port');
+                trace.title = 'Trace ' + (title === 'Inputs' ? 'input ' : 'output ') + value;
+                trace.setAttribute('aria-label', trace.title);
+                trace.onclick = () => tracePort(node, title, value);
+                item.append(trace);
                 const artifacts =
                     node.artifacts?.filter((a) => a.direction === title && a.name === value) || [];
                 if (artifacts.length) {
                     for (const a of artifacts) {
-                        const button = el('button', value, 'asset-link');
+                        const button = el('button', 'Inspect', 'asset-link');
                         button.title = 'Inspect recorded artifact ' + value;
                         button.setAttribute('aria-label', button.title);
                         button.onclick = () => vscode.postMessage({ action: 'artifact', key: a.key });
                         item.append(button);
                     }
-                } else item.append(el('code', value));
+                }
             }
             list.append(item);
         }
@@ -252,11 +378,13 @@ function select(row, options = {}) {
     if (!row) return;
     selected = row.node.name;
     const peers = new Set([...row.parents, ...row.children]);
+    get('stage').classList.toggle('tracing-artifact', !!row.node.artifact);
     for (const r of rows) {
         r.button.setAttribute('aria-pressed', String(r === row));
         r.button.classList.toggle('adjacent', peers.has(r));
         r.button.tabIndex = r === row ? 0 : -1;
         r.mini?.classList.toggle('selected', r === row);
+        r.mini?.classList.toggle('traced', !!row.node.artifact && peers.has(r));
     }
     for (const { from, to, path, group } of edges) {
         const related = from === row || to === row;
@@ -326,6 +454,24 @@ function verticalFitsBetter() {
     return availableScale(breadth, ranks, 224, 108) > availableScale(ranks, breadth, card.dx, card.dy) * 1.1;
 }
 function edgePath(parent, row) {
+    const lane = row.detours.get(parent);
+    if (lane !== undefined) {
+        const u1 = vertical ? parent.y + card.height : parent.x + card.width;
+        const u2 = (vertical ? row.y : row.x) - 4;
+        const v1 = vertical ? parent.x + card.width / 2 : parent.y + card.height / 2;
+        const v2 = vertical ? row.x + card.width / 2 : row.y + card.height / 2;
+        const point = (u, v) => (vertical ? v + ' ' + u : u + ' ' + v);
+        return [
+            'M' + point(u1, v1),
+            'Q' + point(u1 + 18, v1) + ' ' + point(u1 + 18, v1 + 14),
+            'L' + point(u1 + 18, lane - 10),
+            'Q' + point(u1 + 18, lane) + ' ' + point(u1 + 30, lane),
+            'L' + point(u2 - 30, lane),
+            'Q' + point(u2 - 18, lane) + ' ' + point(u2 - 18, lane - 10),
+            'L' + point(u2 - 18, v2 + 14),
+            'Q' + point(u2 - 18, v2) + ' ' + point(u2, v2),
+        ].join(' ');
+    }
     if (vertical) {
         const x1 = parent.x + card.width / 2,
             x2 = row.x + card.width / 2,
@@ -366,7 +512,18 @@ function layout(data) {
         children: [],
         col: 0,
         depth: 0,
-        search: [node.label, node.name, node.group, node.status, ...node.inputs, ...node.outputs]
+        detours: new Map(),
+        search: [
+            node.label,
+            node.artifact ? '' : node.name,
+            node.group,
+            node.status,
+            node.artifact?.type,
+            node.artifact?.declared?.description,
+            node.artifact?.declared?.pythonType,
+            ...node.inputs,
+            ...node.outputs,
+        ]
             .filter(Boolean)
             .join('\n')
             .toLocaleLowerCase(),
@@ -410,13 +567,53 @@ function layout(data) {
     }
     width = rows.reduce((n, r) => Math.max(n, r.x + card.width + card.pad), 0);
     height = rows.reduce((n, r) => Math.max(n, r.y + card.height + card.pad), 0);
+    // Give long connections a clear lane beyond the cards they would otherwise pass through.
+    const lanes = [];
+    const base = vertical ? width : height;
+    for (const row of rows) {
+        for (const parent of row.parents) {
+            if (row.col - parent.col < 2) continue;
+            const side = (r) => (vertical ? r.x : r.y);
+            const extent = vertical ? card.width : card.height;
+            const low = Math.min(side(row), side(parent)) + extent / 2;
+            const high = Math.max(side(row), side(parent)) + extent / 2;
+            if (
+                !rows.some(
+                    (r) =>
+                        r.col > parent.col &&
+                        r.col < row.col &&
+                        side(r) < high + 8 &&
+                        side(r) + extent > low - 8
+                )
+            )
+                continue;
+            let lane = lanes.findIndex((spans) =>
+                spans.every(([start, end]) => row.col < start || parent.col > end)
+            );
+            if (lane < 0) lane = lanes.push([]) - 1;
+            lanes[lane].push([parent.col, row.col]);
+            row.detours.set(parent, base + 14 * lane);
+        }
+    }
+    if (lanes.length) {
+        const extra = card.pad + 14 * (lanes.length - 1);
+        if (vertical) width += extra;
+        else height += extra;
+    }
 }
 function render(data) {
     graph = data;
+    artifactView = artifactGraph(data);
+    get('mode-steps').setAttribute('aria-pressed', String(!artifactMode));
+    get('mode-artifacts').setAttribute('aria-pressed', String(artifactMode));
+    get('mode-steps').querySelector('span').textContent = data.unit === 'cell' ? 'Cells' : 'Steps';
+    get('mode-artifacts').querySelector('span').textContent =
+        data.unit === 'cell' ? 'Variables' : 'Artifacts';
     document.body.dataset.view = data.preview ? 'preview' : data.execution ? 'execution' : 'definition';
     const stage = get('stage'),
         canvasFocused = stage.contains(document.activeElement),
         focusedDetail = get('detail').contains(document.activeElement) ? document.activeElement : null;
+    const previousControl = profileFocus(get('detail'));
     const isCell = data.unit === 'cell',
         type = isCell ? 'cell' : 'step';
     get('back').hidden = !data.execution;
@@ -462,7 +659,7 @@ function render(data) {
     stage.replaceChildren();
     get('detail').replaceChildren();
     edges = [];
-    layout(data);
+    layout(artifactMode ? artifactView : data);
     const total = data.nodes.reduce((n, row) => n + row.dependencies.length, 0);
     get('status').textContent =
         (data.execution
@@ -470,13 +667,20 @@ function render(data) {
             : data.preview
               ? 'Source preview · '
               : '') +
-        rows.length +
+        data.nodes.length +
         ' ' +
         type +
-        (rows.length === 1 ? '' : 's') +
+        (data.nodes.length === 1 ? '' : 's') +
         ' · ' +
         total +
-        (total === 1 ? ' dependency' : ' dependencies');
+        (total === 1 ? ' dependency' : ' dependencies') +
+        (artifactMode
+            ? ' · ' +
+              artifactView.count +
+              ' ' +
+              (isCell ? 'variable' : 'artifact') +
+              (artifactView.count === 1 ? '' : 's')
+            : '');
     get('empty').hidden = !!rows.length;
     get('empty').textContent = isCell
         ? 'No Python cells to show.'
@@ -498,7 +702,8 @@ function render(data) {
         for (const parent of row.parents) {
             const group = svg('g', { class: 'link' }, drawing),
                 d = edgePath(parent, row);
-            if (data.execution) {
+            if (row.detours.has(parent)) group.dataset.detour = 'true';
+            if (data.execution && !artifactMode) {
                 const next = statusGroup(row.node.status);
                 group.dataset.route =
                     ['good', 'cached'].includes(statusGroup(parent.node.status)) && next
@@ -510,7 +715,7 @@ function render(data) {
             const path = svg('path', { d, class: 'edge' }, group);
             svg('path', { d, class: 'flow-line', pathLength: 100 }, group);
             const assets = sharedAssets(parent, row);
-            if (assets.length) {
+            if (!artifactMode && assets.length) {
                 const mid = path.getPointAtLength(path.getTotalLength() / 2);
                 const label = svg(
                     'text',
@@ -523,6 +728,10 @@ function render(data) {
                     (first.length > limit ? first.slice(0, limit - 1) + '…' : first) +
                     (assets.length > 1 ? ' +' + (assets.length - 1) : '');
                 svg('title', {}, group).textContent = assets.join(', ');
+                if (assets.length === 1) {
+                    label.classList.add('trace-label');
+                    label.onclick = () => tracePort(parent.node, 'Outputs', first);
+                }
             }
             edges.push({ from: parent, to: row, path, group });
         }
@@ -542,14 +751,26 @@ function render(data) {
             button.title += '\n' + findings.map((f) => f.message).join('\n');
         }
         let subtitle = n.outputs.length ? n.outputs.join(' · ') : n.group || 'No outputs';
-        if (data.execution) {
+        if (data.execution && !n.artifact) {
             button.dataset.state = statusGroup(n.status) || 'idle';
             subtitle = statusLabel(n.status) + (n.duration === null ? '' : ' · ' + duration(n.duration));
             button.title += ' · ' + subtitle;
         }
         const tile = el('span', undefined, 'node-icon'),
             copy = el('span', undefined, 'node-copy');
-        tile.append(glyph(row.role));
+        if (n.artifact) {
+            button.dataset.kind = artifactStyle(n.artifact.type);
+            const context = !row.parents.length
+                ? n.artifact.origin === 'input'
+                    ? 'Pipeline input'
+                    : 'Unresolved input'
+                : !row.children.length
+                  ? 'Final output'
+                  : row.children.length + (row.children.length === 1 ? ' consumer' : ' consumers');
+            subtitle = n.artifact.type + ' · ' + context;
+            button.title = [n.label, subtitle, n.artifact.declared?.description].filter(Boolean).join(' · ');
+        }
+        tile.append(glyph(n.artifact ? artifactIcon(button.dataset.kind) : row.role));
         copy.append(el('strong', n.label || n.name), el('small', subtitle));
         button.append(tile, copy);
         button.onclick = () => select(row);
@@ -585,7 +806,8 @@ function render(data) {
             },
             map
         );
-        if (data.execution) row.mini.dataset.state = row.button.dataset.state;
+        if (row.button.dataset.state) row.mini.dataset.state = row.button.dataset.state;
+        if (row.button.dataset.kind) row.mini.dataset.kind = row.button.dataset.kind;
     }
     viewportBox = svg('rect', { class: 'map-window' }, map);
     if (initialFit && data.preview && rows.length) {
@@ -605,7 +827,7 @@ function render(data) {
         focus: canvasFocused,
         reveal: !previous && !!alert,
     });
-    if (focusedDetail) {
+    if (focusedDetail && !restoreProfileFocus(get('detail'), previousControl)) {
         const { action, peer } = focusedDetail.dataset;
         const next = [...get('detail').querySelectorAll('button')].find(
             (b) => (action && b.dataset.action === action) || (peer && b.dataset.peer === peer)
@@ -650,7 +872,7 @@ canvas.onpointerdown = (e) => {
         e.button !== 0 ||
         !e.isPrimary ||
         e.pointerType === 'touch' ||
-        e.target.closest('button') ||
+        e.target.closest('button, .trace-label') ||
         !canvas.classList.contains('pannable')
     )
         return;
@@ -713,6 +935,8 @@ document.addEventListener('keydown', (e) => {
         get('find').select();
     }
 });
+get('mode-steps').onclick = () => setMode(false);
+get('mode-artifacts').onclick = () => setMode(true);
 get('next').onclick = () => cycle(1);
 get('prev').onclick = () => cycle(-1);
 get('minus').onclick = () => setZoom(Math.max(0.1, +(zoom - 0.15).toFixed(2)));
@@ -745,7 +969,8 @@ window.addEventListener('message', ({ data }) => {
         showCount();
     }
     if (data.graph) render(data.graph);
-    if (data.select !== undefined) select(byId.get(data.select), { reveal: true });
+    if (data.select !== undefined && !(data.graph && byId.get(selected)?.node.artifact))
+        select(byId.get(data.select), { reveal: true });
     else if (!data.graph) {
         if (!graph) get('title').textContent = data.loading || data.name || 'Pipeline DAG';
         get('status').textContent = data.error

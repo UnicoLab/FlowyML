@@ -92,6 +92,7 @@ class Sources:
         self.real_root = self.root.resolve()
         self.buffers = {Path(p).resolve(): text for p, text in request.get("buffers", {}).items()}
         self.modules = {}
+        self.ports = {}
         self.files = set()
 
     def read(self, path):
@@ -103,7 +104,12 @@ class Sources:
             else:
                 with tokenize.open(path) as stream:
                     source = stream.read()
-            self.modules[path] = (ast.parse(source.lstrip("\ufeff"), filename=str(path)), outline(source) or {})
+            tree = ast.parse(source.lstrip("\ufeff"), filename=str(path))
+            # Expose the syntax tree before tracing imports so mutually importing files terminate.
+            self.modules[path] = (tree, {})
+            exports = self.ports[path] = {}
+            row = outline(source, resolve_port=lambda ref: self.resolve(path, ref, port=True), exported_ports=exports)
+            self.modules[path] = (tree, row or {})
         return self.modules[path]
 
     def module_path(self, source, module, level):
@@ -124,13 +130,17 @@ class Sources:
                         return path
         return None
 
-    def resolve(self, file, ref, seen=frozenset()):
+    def resolve(self, file, ref, seen=frozenset(), *, port=False):
         if not ref or (file, ref) in seen:
             return None
         tree, item = self.read(file)
-        for step in item.get("steps", []):
-            if step["symbol"] == ref:
-                return {**step, "file": str(file)}
+        if port:
+            if ref in self.ports[file]:
+                return self.ports[file][ref]
+        else:
+            for step in item.get("steps", []):
+                if step["symbol"] == ref:
+                    return {**step, "file": str(file)}
         seen = seen | {(file, ref)}
         for stmt in tree.body:
             if not isinstance(stmt, (ast.ImportFrom, ast.Import)):
@@ -147,13 +157,13 @@ class Sources:
                     module, level, target = alias.name, 0, suffix
                 path = self.module_path(file, module, level)
                 if path and target:
-                    step = self.resolve(path, target, seen)
+                    step = self.resolve(path, target, seen, port=port)
                     if step:
                         return step
                 if isinstance(stmt, ast.ImportFrom) and suffix:
                     path = self.module_path(file, ".".join(filter(None, (module, alias.name))), level)
                     if path:
-                        return self.resolve(path, suffix, seen)
+                        return self.resolve(path, suffix, seen, port=port)
         return None
 
 
@@ -233,6 +243,8 @@ def build_graph(title, steps, partial, source, entry=None):
         "unit": "step",
         "preview": True,
         "symbol": entry["symbol"] if entry else None,
+        "pipelineInputs": sorted(external_inputs),
+        "portDetails": entry.get("portDetails", {}) if entry else {},
         "nodes": nodes,
         "issues": issues,
         "errors": [],

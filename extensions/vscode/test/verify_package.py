@@ -17,7 +17,16 @@ with ZipFile("dist/flowyml-studio.vsix") as archive:
         snippets = json.loads(archive.read("extension/" + item["path"].removeprefix("./")))
         if not snippets:
             raise ValueError("The packaged snippet collection is empty")
-    for name in ("src/liveGraph.js", "src/inspection.js", "python/source_preview.py", "media/graph.js", "media/run.js"):
+    for name in (
+        "src/liveGraph.js",
+        "src/inspection.js",
+        "python/source_preview.py",
+        "media/graph.js",
+        "media/artifactGraph.js",
+        "media/artifactProfile.js",
+        "media/artifactProfile.css",
+        "media/run.js",
+    ):
         if archive.read("extension/" + name) != Path(name).read_bytes():
             raise ValueError(f"{name} differs in the packaged VSIX")
 

@@ -95,7 +95,10 @@ async function run() {
                 .some((d) => d.source === 'FlowyML graph' && d.message.includes('samplse')),
         'diagnostic on unsaved imported step'
     );
-    await until(async () => (await automatic.locator('.edge').count()) === 3, 'preview of the disconnected step');
+    await until(
+        async () => (await automatic.locator('.edge').count()) === 3,
+        'preview of the disconnected step'
+    );
     await automatic.locator('#check-count').click();
     assert.match(await automatic.locator('#check-list').innerText(), /samplse.*Did you mean 'samples'/);
     await editDeclaration(originalDeclaration);
@@ -402,6 +405,11 @@ async function run() {
     assert.equal(await live.locator('#run-status').textContent(), 'Running');
     await live.getByRole('tab', { name: /Metrics/ }).click();
     assert.ok((await live.locator('.metrics').innerText()).includes('validation_loss'));
+    const metricPlot = live.getByRole('slider', { name: 'Inspect validation_loss samples' });
+    await metricPlot.press('Home');
+    assert.match(await metricPlot.getAttribute('aria-valuetext'), /Step 0, 0.32/);
+    await metricPlot.press('End');
+    assert.match(await metricPlot.getAttribute('aria-valuetext'), /Step 1, 0.155/);
     await live.getByRole('button', { name: 'View DAG' }).click();
     const runningGraph = await studioFrame(browser, entry.run.pipeline_name, 'execution');
     const forecast = runningGraph.locator('.node[aria-pressed=true]');
@@ -479,7 +487,19 @@ async function run() {
     );
     await live.getByRole('button', { name: 'View DAG' }).click();
     const datasetGraph = await studioFrame(browser, entry.run.pipeline_name, 'execution');
-    await datasetGraph.getByRole('button', { name: 'Inspect recorded artifact features' }).click();
+    await datasetGraph.getByRole('button', { name: 'Trace input features' }).click();
+    assert.match(await datasetGraph.locator('#detail .dataset-profile table').innerText(), /18.5/);
+    const profile = datasetGraph.locator('#detail .dataset-profile');
+    await profile.getByRole('button', { name: 'Sort columns by Mean' }).click();
+    assert.equal(await profile.locator('tbody tr:first-child .column-name').innerText(), 'units');
+    await profile.getByRole('button', { name: 'Sort columns by Mean' }).click();
+    assert.equal(await profile.locator('tbody tr:first-child .column-name').innerText(), 'price');
+    await profile.getByRole('searchbox').fill('units');
+    assert.equal(await profile.locator('tbody tr').count(), 1);
+    await profile.getByRole('button', { name: 'Inspect column units' }).click();
+    assert.ok(await profile.getByRole('img', { name: 'units ranges from 0 to 78' }).isVisible());
+    assert.match(await datasetGraph.locator('#detail').innerText(), /build_features/);
+    await datasetGraph.getByRole('button', { name: 'Open in run overview' }).click();
     live = await studioFrame(browser, entry.run.pipeline_name, 'run');
     await live.locator('.dataset-profile table').waitFor();
     assert.match(await live.locator('.dataset-profile table').innerText(), /18.5/);
@@ -491,7 +511,27 @@ async function run() {
     const baseline = await studioFrame(browser, 'Forecast baseline', 'run');
     await baseline.getByRole('button', { name: 'View DAG' }).click();
     const modelGraph = await studioFrame(browser, 'Forecast baseline', 'execution');
-    await modelGraph.getByRole('button', { name: 'Inspect recorded artifact trained_model' }).click();
+    await modelGraph.getByRole('button', { name: 'Trace output trained_model' }).click();
+    assert.equal(
+        await modelGraph.getByRole('button', { name: 'Artifact graph' }).getAttribute('aria-pressed'),
+        'true'
+    );
+    assert.equal(await modelGraph.locator('#detail .curve .series').count(), 2);
+    const loss = modelGraph.getByRole('slider', { name: 'Inspect loss samples', exact: true });
+    await loss.press('Home');
+    assert.equal(await loss.getAttribute('aria-valuetext'), 'Epoch 1, 0.94');
+    await loss.press('ArrowRight');
+    assert.equal(await loss.getAttribute('aria-valuetext'), 'Epoch 2, 0.64');
+    await loss.press('Escape');
+    assert.equal(await loss.getAttribute('aria-valuetext'), 'Epoch 6, 0.22');
+    const plotBounds = await loss.boundingBox();
+    await loss.click({ position: { x: 1, y: plotBounds.height / 2 } });
+    assert.equal(await loss.getAttribute('aria-valuetext'), 'Epoch 1, 0.94');
+    await modelGraph.getByRole('button', { name: 'Return loss to latest sample' }).click();
+    assert.equal(await loss.getAttribute('aria-valuetext'), 'Epoch 6, 0.22');
+    assert.match(await modelGraph.locator('#detail .artifact-facts').innerText(), /Sequential/);
+    await modelGraph.getByRole('button', { name: 'Fit artifact path' }).click();
+    await modelGraph.getByRole('button', { name: 'Open in run overview' }).click();
     const modelView = await studioFrame(browser, 'Forecast baseline', 'run');
     await modelView.locator('.curve').first().waitFor();
     assert.equal(await modelView.locator('.curve .series').count(), 2);
@@ -650,6 +690,28 @@ async function run() {
         'models/mean',
     ]);
     assert.ok(!vscode.languages.getDiagnostics(lightDoc.uri).some((d) => d.source === 'FlowyML graph'));
-    console.log('Opening the Light example displayed the training, validation and model connections.');
+    await lightPreview.getByRole('button', { name: 'Artifact graph' }).click();
+    assert.equal(await lightPreview.locator('.node[data-role="artifact"]').count(), 4);
+    assert.ok((await lightPreview.locator('.link[data-detour=true]').count()) > 0);
+    await lightPreview.locator('.node[data-kind="model"]').click();
+    assert.match(await lightPreview.locator('#detail').innerText(), /Predict the average delivery time/);
+    assert.match(await lightPreview.locator('#detail .artifact-type').innerText(), /float/);
+    assert.equal(await lightPreview.locator('.link.related').count(), 2);
+    if (process.env.FLOWYML_TEST_PREVIEWS) {
+        await execute('workbench.action.closePanel');
+        await execute('workbench.action.closeSidebar');
+        await page.setViewportSize({ width: 1850, height: 830 });
+        await lightPreview.getByRole('button', { name: 'Fit graph' }).click();
+        await lightPreview.locator('body').screenshot({
+            path: path.join(process.env.FLOWYML_TEST_PREVIEWS, 'artifact-lineage.png'),
+            scale: 'css',
+        });
+    }
+    await lightPreview.getByRole('button', { name: 'Fit artifact path' }).click();
+    await lightPreview.getByRole('button', { name: 'Step graph' }).click();
+    assert.equal(await lightPreview.locator('.node').count(), 3);
+    console.log(
+        'Artifact routing, declared contracts, inline model training curves, dataset columns and navigation passed in VS Code.'
+    );
 }
 module.exports = { run };

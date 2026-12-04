@@ -1,0 +1,182 @@
+.artifact-facts,
+.curves {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+    gap: 8px;
+}
+.artifact-facts {
+    margin: 0;
+}
+.artifact-facts dt,
+.curve small {
+    color: var(--muted);
+    font-size: 11px;
+}
+.artifact-facts dd {
+    margin: 2px 0;
+    overflow-wrap: anywhere;
+}
+.curve {
+    margin: 0;
+    border: 1px solid var(--flow-line);
+    border-radius: 8px;
+    padding: 9px;
+    color: var(--flow-blue);
+}
+.curve:nth-child(even) {
+    color: var(--flow-violet);
+}
+.curve figcaption {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px;
+}
+.curve svg {
+    display: block;
+    width: 100%;
+    height: 60px;
+}
+.curve .series {
+    vector-effect: non-scaling-stroke;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.75;
+}
+.curve .gridline {
+    fill: none;
+    stroke: var(--flow-line);
+    stroke-width: 0.6;
+}
+.curve .last-point {
+    fill: currentColor;
+}
+.profile-table {
+    max-width: 100%;
+    overflow-x: auto;
+}
+.asset-value {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+.curve {
+    transition: border-color 0.14s;
+}
+.curve:focus-within,
+.curve.sample-pinned {
+    border-color: currentColor;
+}
+.curve [role='slider'] {
+    height: 80px;
+    cursor: crosshair;
+    touch-action: pan-y;
+}
+.curve [role='slider']:focus-visible {
+    outline: 1px solid var(--vscode-focusBorder);
+    outline-offset: 1px;
+}
+.curve figcaption strong:last-child,
+.sample-controls small {
+    font-variant-numeric: tabular-nums;
+}
+.sample-ruler {
+    stroke: currentColor;
+    opacity: 0.5;
+    stroke-dasharray: 3 3;
+    vector-effect: non-scaling-stroke;
+}
+.sample-controls,
+.profile-tools {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    min-width: 0;
+}
+.sample-controls button {
+    font-size: 11px;
+    padding: 2px 6px;
+}
+.sample-controls button:disabled {
+    visibility: hidden;
+}
+.column-filter {
+    min-width: 0;
+    width: 100%;
+    padding: 5px 7px;
+    font: inherit;
+    color: var(--vscode-input-foreground);
+    background: var(--vscode-input-background);
+    border: 1px solid var(--flow-line);
+    border-radius: 4px;
+}
+.column-count {
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+.profile-tools {
+    margin-block: 5px 8px;
+}
+.profile-table th button,
+.column-name {
+    font: inherit;
+    color: inherit;
+    padding: 2px 0;
+    background: transparent;
+    border: 0;
+    text-align: start;
+}
+.profile-table th[aria-sort='ascending'] button::after {
+    content: ' ↑';
+}
+.profile-table th[aria-sort='descending'] button::after {
+    content: ' ↓';
+}
+.column-name {
+    color: var(--accent);
+    cursor: pointer;
+}
+.column-name[aria-pressed='true'] {
+    font-weight: 700;
+    text-decoration: underline;
+}
+.column-inspector {
+    padding: 9px;
+    margin-block: 8px;
+    border: 1px solid var(--flow-line);
+    border-radius: 6px;
+}
+.column-inspector > span {
+    margin-inline-start: 0.6em;
+}
+.column-inspector .artifact-facts {
+    margin-block-start: 6px;
+    grid-template-columns: repeat(auto-fit, minmax(60px, 1fr));
+}
+.column-inspector svg {
+    width: 100%;
+    height: 20px;
+    margin-top: 8px;
+}
+.column-inspector svg path {
+    stroke: var(--flow-line);
+    stroke-width: 2;
+    fill: none;
+}
+.column-inspector svg circle {
+    fill: var(--flow-teal);
+}
+.metric-overview .curves {
+    margin-block: 8px 14px;
+}
+@media (prefers-reduced-motion: reduce) {
+    .curve {
+        transition: none;
+    }
+}
+
+.sample-area {
+    fill: currentColor;
+    opacity: 0.1;
+    stroke: none;
+}

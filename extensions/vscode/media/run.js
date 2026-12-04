@@ -33,17 +33,7 @@ function time(value) {
         ? value
         : date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
 }
-function fact(list, key, value) {
-    const wrap = el('div');
-    wrap.append(el('dt', key), el('dd', value));
-    list.append(wrap);
-}
-function size(n) {
-    if (n === null || n === undefined) return '';
-    if (n < 1024) return n + ' B';
-    const level = Math.min(3, Math.floor(Math.log(n) / Math.log(1024)));
-    return Number((n / 1024 ** level).toFixed(1)) + ' ' + ['B', 'KiB', 'MiB', 'GiB'][level];
-}
+
 function steps(data) {
     const fragment = document.createDocumentFragment();
     if (!data.length)
@@ -140,88 +130,12 @@ function metrics(data) {
             );
         }
     }
-    return table;
-}
-function curveCard(series) {
-    const figure = el('figure', undefined, 'curve');
-    const points = series.points,
-        first = points[0],
-        last = points.at(-1);
-    const xs = points.map((p) => p.x),
-        ys = points.map((p) => p.y);
-    const xMin = Math.min(...xs),
-        xMax = Math.max(...xs),
-        yMin = Math.min(...ys),
-        yMax = Math.max(...ys);
-    const chart = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    chart.setAttribute('viewBox', '0 0 220 54');
-    chart.setAttribute('preserveAspectRatio', 'none');
-    chart.setAttribute('aria-hidden', 'true');
-    function shape(tag, attrs) {
-        const node = document.createElementNS(chart.namespaceURI, tag);
-        for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
-        chart.append(node);
-    }
-    const x = (p) => (xMax === xMin ? 110 : 5 + (210 * (p.x - xMin)) / (xMax - xMin));
-    const y = (p) => (yMax === yMin ? 27 : 48 - (42 * (p.y - yMin)) / (yMax - yMin));
-    shape('path', { d: 'M5 6H215 M5 27H215 M5 48H215', class: 'gridline' });
-    shape('path', {
-        d: points
-            .map((p, i) => (i && p.segment === points[i - 1].segment ? 'L' : 'M') + x(p) + ' ' + y(p))
-            .join(' '),
-        class: 'series',
-    });
-    shape('circle', { cx: x(last), cy: y(last), r: 2.8, class: 'last-point' });
-    const caption = el('figcaption');
-    caption.append(el('strong', series.name), el('span', String(last.y)));
-    figure.append(
-        caption,
-        chart,
-        el('small', series.axis + ' ' + first.x + '–' + last.x + ' · Range ' + yMin + '–' + yMax)
-    );
-    return figure;
-}
-function columnProfile(columns) {
-    const section = el('section', undefined, 'dataset-profile');
-    section.append(el('h3', 'Column statistics'));
-    const table = el('table', undefined, 'metrics'),
-        header = table.createTHead().insertRow(),
-        body = table.createTBody();
-    const available = [
-        ['name', 'Column'],
-        ['type', 'Type'],
-        ['count', 'Count'],
-        ['missing', 'Missing'],
-        ['mean', 'Mean'],
-        ['std', 'Std. dev.'],
-        ['min', 'Min'],
-        ['median', 'Median'],
-        ['max', 'Max'],
-        ['unique', 'Unique'],
-    ].filter(
-        ([key]) =>
-            key === 'name' || columns.some((c) => c[key] !== undefined && c[key] !== null && c[key] !== '')
-    );
-    for (const [, label] of available) {
-        const th = el('th', label);
-        th.scope = 'col';
-        header.append(th);
-    }
-    const wrap = el('div', undefined, 'profile-table');
-    wrap.append(table);
-    const more = el('button', 'Show more columns', 'quiet');
-    let offset = 0;
-    function page() {
-        for (const c of columns.slice(offset, offset + 30)) {
-            const row = body.insertRow();
-            for (const [key] of available) row.append(el('td', c[key] ?? '—'));
-        }
-        offset += 30;
-        more.hidden = offset >= columns.length;
-    }
-    more.onclick = page;
-    page();
-    section.append(wrap, more);
+    const trends = data.filter((m) => m.trend);
+    if (!trends.length) return table;
+    const section = el('div', undefined, 'metric-overview'),
+        charts = el('div', undefined, 'curves');
+    for (const metric of trends) charts.append(curveCard(metric.trend, 'metric:' + run.id));
+    section.append(charts, table);
     return section;
 }
 const openAssets = new Set(saved.assets || []);
@@ -241,24 +155,7 @@ function artifacts(data) {
         line.append(head, body);
         function populate() {
             if (body.childElementCount) return;
-            const facts = el('dl', undefined, 'artifact-facts');
-            for (const [label, value] of [
-                ['Producer', asset.step],
-                ['Declared output', asset.output],
-                ...asset.facts,
-            ])
-                if (value) fact(facts, label, value);
-            if (facts.children.length) body.append(facts);
-            if (asset.curves.length) {
-                body.append(el('h3', 'Training history'));
-                const charts = el('div', undefined, 'curves');
-                for (const curve of asset.curves) charts.append(curveCard(curve));
-                body.append(charts);
-            }
-            if (asset.columns.length) body.append(columnProfile(asset.columns));
-            if (asset.value) body.append(el('pre', asset.value, 'asset-value'));
-            if (!body.childElementCount)
-                body.append(el('p', 'No additional metadata was recorded.', 'muted'));
+            appendArtifactProfile(body, asset);
         }
         line.open = openAssets.has(asset.key);
         if (line.open) populate();
@@ -294,9 +191,10 @@ function renderTab() {
     if (lastContent === key) return;
     lastContent = key;
     const focused = content.contains(document.activeElement) ? document.activeElement : null;
+    const previousControl = profileFocus(content);
     const body = { steps, metrics, artifacts }[tab](collection);
     content.replaceChildren(body);
-    if (focused?.dataset.step) {
+    if (!restoreProfileFocus(content, previousControl) && focused?.dataset.step) {
         const same = [...content.querySelectorAll('[data-step]')].find(
             (n) =>
                 n.tagName === focused.tagName &&

@@ -26,6 +26,34 @@ class SourcePreviewTests(unittest.TestCase):
             },
         )
 
+    def test_artifact_contracts_follow_unsaved_imports_and_reexports(self):
+        main = """from flowyml.light import Pipeline, step
+from .ports import observations as rows
+from . import contracts as types
+@step(outputs=rows)
+def load(): return []
+@step(inputs={"values": rows}, outputs=types.fitted)
+def train(values): return 1
+job = Pipeline.from_steps(load, train, name="cross-file")
+"""
+        result = self.graph(
+            main,
+            **{
+                "ports.py": "from .contracts import samples as observations\n",
+                "contracts.py": "from flowyml.light import Dataset, Model\nsamples = Dataset('data/samples', list, 'Lab records')\nfitted = Model('model/v1', python_type=int)\nraise RuntimeError('must not import')\n",
+            },
+        )
+        graph = result["graphs"][0]
+        self.assertEqual(graph["issues"], [])
+        load, train = graph["nodes"]
+        self.assertEqual(train["dependencies"], [load["name"]])
+        self.assertEqual(
+            load["portDetails"]["data/samples"],
+            {"type": "Dataset", "pythonType": "list", "description": "Lab records"},
+        )
+        self.assertEqual(train["portDetails"]["model/v1"]["pythonType"], "int")
+        self.assertIn(str(self.file.parent / "contracts.py"), result["files"])
+
     def test_import_alias_unsaved_buffers_and_factory_membership(self):
         result = self.graph(
             """from flowyml import Pipeline as P

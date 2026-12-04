@@ -71,11 +71,23 @@ test('summary, last observation and missing metric values remain distinct', () =
             { name: 'diverged', value: null, step: 0 },
         ],
     });
-    assert.deepEqual(model.metrics, [
-        { name: 'loss', summary: '0', latest: '0.2', step: 1, samples: 2 },
-        { name: 'bias', summary: '0' },
-        { name: 'diverged', latest: '', step: 0, samples: 1 },
-    ]);
+    assert.equal(model.metrics[0].trend.axis, 'Step');
+    assert.deepEqual(
+        model.metrics[0].trend.points.map((p) => [p.x, p.y]),
+        [
+            [0, 1],
+            [1, 0.2],
+        ]
+    );
+    assert.equal(model.metrics[2].trend, undefined);
+    assert.deepEqual(
+        model.metrics.map(({ trend, ...values }) => values),
+        [
+            { name: 'loss', summary: '0', latest: '0.2', step: 1, samples: 2 },
+            { name: 'bias', summary: '0' },
+            { name: 'diverged', latest: '', step: 0, samples: 1 },
+        ]
+    );
 });
 test('audit timing uses timezone offsets and never turns absent timing into zero', () => {
     const a = describeRun({
