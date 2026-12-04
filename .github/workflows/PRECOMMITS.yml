@@ -28,14 +28,15 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Check pull request title
+      - name: Check Pull Request Title
         if: github.event_name == 'pull_request'
         env:
           TITLE: ${{ github.event.pull_request.title }}
+          TITLE_PATTERN: '^(break|build|ci|docs|feat|fix|perf|refactor|style|test|ops|hotfix|release|maint|init|enh|revert|reformat)(\([\w.,\-()/]+\))?(!)?:\s.+$'
         run: |
           python - <<'PYTHON'
           import os, re
-          if not re.fullmatch(r"(break|build|ci|docs|feat|fix|perf|refactor|style|test|ops|hotfix|release|maint|init|enh|revert|reformat)(\([\w.,\-()/]+\))?!?:\s.+", os.environ["TITLE"]):
+          if not re.fullmatch(os.environ["TITLE_PATTERN"], os.environ["TITLE"]):
               raise SystemExit("Use a conventional commit title for the pull request.")
           PYTHON
       - name: Run pre-commit

@@ -95,7 +95,7 @@ async function run() {
                 .some((d) => d.source === 'FlowyML graph' && d.message.includes('samplse')),
         'diagnostic on unsaved imported step'
     );
-    assert.equal(await automatic.locator('.edge').count(), 3);
+    await until(async () => (await automatic.locator('.edge').count()) === 3, 'preview of the disconnected step');
     await automatic.locator('#check-count').click();
     assert.match(await automatic.locator('#check-list').innerText(), /samplse.*Did you mean 'samples'/);
     await editDeclaration(originalDeclaration);

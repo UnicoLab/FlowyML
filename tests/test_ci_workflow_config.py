@@ -32,7 +32,7 @@ def _pr_title_pattern() -> str:
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     steps = workflow["jobs"]["pre-commit-checks"]["steps"]
     step = next(s for s in steps if s.get("name") == "Check Pull Request Title")
-    return step["with"]["regexp"]
+    return step["env"]["TITLE_PATTERN"]
 
 
 def _commit_msg_pattern() -> str:
