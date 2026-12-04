@@ -4,9 +4,11 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.exceptions import RequestValidationError
 import os
+import sys
 import traceback
 import uuid
 from contextlib import asynccontextmanager
+from collections.abc import Sequence
 
 from loguru import logger
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -23,11 +25,12 @@ from flowyml.ui.backend.security import (
     is_production,
     is_public_path,
 )
+from flowyml.utils.serialization import dumps_metadata
 
 # OpenTelemetry Imports
 from opentelemetry import trace, metrics
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter, SpanExportResult
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from opentelemetry.exporter.prometheus import PrometheusMetricReader
@@ -61,6 +64,16 @@ from flowyml.ui.backend.routers import (
     stacks,  # Stack Management
 )
 
+
+class DiagnosticSpanExporter(ConsoleSpanExporter):
+    """Write each background batch to the current diagnostic stream."""
+
+    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+        # A redirect used when the application was imported may already be closed.
+        self.out = sys.stderr
+        return super().export(spans)
+
+
 # Initialize OpenTelemetry
 resource = Resource(
     attributes={
@@ -81,14 +94,14 @@ if _otlp_endpoint:
         )
     except ImportError:
         # Fallback to console if OTLP exporter not installed
-        trace_provider.add_span_processor(BatchSpanProcessor(ConsoleSpanExporter()))
+        trace_provider.add_span_processor(BatchSpanProcessor(DiagnosticSpanExporter()))
 elif os.getenv("FLOWYML_OTEL_CONSOLE", "").strip().lower() in {"1", "true", "yes", "on"}:
     # Opt-in local debugging. The console exporter prints a multi-line JSON
     # document per span - four or more per HTTP request - so enabling it by
     # default drowned real log output and made `flowyml ui` unreadable in a
     # terminal. Tracing stays fully active either way; only the noisy stdout
     # sink is opt-in.
-    trace_provider.add_span_processor(BatchSpanProcessor(ConsoleSpanExporter()))
+    trace_provider.add_span_processor(BatchSpanProcessor(DiagnosticSpanExporter()))
 trace.set_tracer_provider(trace_provider)
 
 # Metrics (Prometheus)
@@ -96,7 +109,10 @@ reader = PrometheusMetricReader()
 meter_provider = MeterProvider(resource=resource, metric_readers=[reader])
 metrics.set_meter_provider(meter_provider)
 
-# Routers included above
+
+class MetadataJSONResponse(JSONResponse):
+    def render(self, content: object) -> bytes:
+        return dumps_metadata(content).encode("utf-8")
 
 
 @asynccontextmanager
@@ -111,6 +127,7 @@ app = FastAPI(
     description="Real-time UI for flowyml pipelines",
     version=__version__,
     lifespan=lifespan,
+    default_response_class=MetadataJSONResponse,
 )
 
 # Instrument FastAPI

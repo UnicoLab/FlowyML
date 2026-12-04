@@ -1,0 +1,533 @@
+body {
+    min-width: 0;
+    --signal: var(--flow-blue);
+    --good: var(--vscode-testing-iconPassed, var(--flow-teal));
+    --bad: var(--vscode-testing-iconFailed, var(--vscode-errorForeground));
+    --timeline: var(--flow-line);
+}
+body[data-state='bad'] {
+    --signal: var(--bad);
+}
+body[data-state='good'] {
+    --signal: var(--good);
+}
+.run-page {
+    max-width: 1100px;
+    margin: 0 auto;
+    padding: clamp(12px, 2.8vw, 26px) clamp(12px, 3vw, 34px) 25px;
+}
+.run-hero {
+    position: relative;
+    border: 1px solid var(--flow-line);
+    border-top: 2px solid color-mix(in srgb, var(--signal) 80%, var(--flow-line));
+    border-radius: 11px;
+    padding: 15px 17px;
+    background:
+        radial-gradient(
+            ellipse at 12% 0%,
+            color-mix(in srgb, var(--signal) 11%, transparent),
+            transparent 80%
+        ),
+        var(--surface);
+}
+.run-head,
+.identity,
+.actions,
+.run-id,
+.tabs,
+.step-info,
+.step-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+}
+.run-head {
+    justify-content: space-between;
+    gap: 11px 15px;
+}
+.identity {
+    min-width: 0;
+    gap: 8px 11px;
+}
+.identity .brand-mark {
+    color: var(--signal);
+    background: color-mix(in srgb, var(--signal) 9%, var(--surface));
+    border-color: color-mix(in srgb, var(--signal) 42%, transparent);
+    box-shadow: 0 0 15px color-mix(in srgb, var(--signal) 12%, transparent);
+}
+.actions,
+.step-actions {
+    gap: 5px;
+}
+.actions .icon {
+    width: 14px;
+    height: 14px;
+}
+.run-id {
+    margin-top: 8px;
+    gap: 5px;
+    color: var(--muted);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+}
+.run-id code {
+    font-size: 11px;
+}
+.run-id button {
+    font-size: 11px;
+    min-height: 20px;
+    padding: 0 6px;
+}
+#activity:not(:empty) {
+    font-size: 12px;
+    margin-top: 6px;
+}
+#facts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(126px, 100%), 1fr));
+    margin: 12px 0 18px;
+    gap: 7px;
+}
+#facts > div {
+    min-width: 0;
+    background: var(--surface);
+    border: 1px solid var(--flow-line);
+    border-radius: 7px;
+    padding: 8px 11px;
+}
+dt,
+.secondary {
+    color: var(--muted);
+    font-size: 12px;
+}
+dd {
+    margin-top: 2px;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+.state {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    font-weight: 550;
+    white-space: nowrap;
+    color: var(--muted);
+}
+.state::before {
+    content: '○';
+    font-weight: 700;
+    font-size: 13px;
+}
+.state.good {
+    color: var(--good);
+}
+.state.good::before {
+    content: '✓';
+}
+.state.bad {
+    color: var(--bad);
+}
+.state.bad::before {
+    content: '×';
+}
+.state.live {
+    color: var(--flow-blue);
+}
+.state.live::before {
+    content: '●';
+    animation: status-light 2.4s ease-in-out infinite;
+}
+.state.cached {
+    color: var(--flow-violet);
+}
+.state.cached::before {
+    content: '↺';
+}
+@keyframes status-light {
+    0%,
+    100% {
+        text-shadow: none;
+    }
+    50% {
+        text-shadow: 0 0 6px currentColor;
+    }
+}
+#run-status {
+    padding: 2px 8px;
+    border: 1px solid color-mix(in srgb, currentColor 65%, transparent);
+    background: color-mix(in srgb, currentColor 8%, transparent);
+    border-radius: 12px;
+}
+.detail-nav {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px 12px;
+    border-bottom: 1px solid var(--flow-line);
+    margin-bottom: 13px;
+}
+.tabs {
+    gap: 12px;
+}
+.tabs button {
+    border: 0;
+    border-radius: 0;
+    border-bottom: 2px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    padding: 7px 3px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+.tabs button[aria-selected='true'] {
+    color: var(--vscode-editor-foreground);
+    border-color: var(--flow-teal);
+    font-weight: 600;
+}
+.tabs .count {
+    background: var(--vscode-badge-background);
+    color: var(--vscode-badge-foreground);
+    font-size: 10px;
+    padding: 0 5px;
+    border-radius: 7px;
+    min-width: 17px;
+}
+#failures {
+    color: var(--bad);
+    font-size: 12px;
+    min-height: 23px;
+}
+#failures[aria-pressed='true'] {
+    border-color: currentColor;
+}
+#content {
+    min-width: 0;
+    position: relative;
+}
+#content:has(> .step)::before {
+    content: '';
+    position: absolute;
+    left: 4px;
+    top: 20px;
+    bottom: 20px;
+    width: 1px;
+    background: var(--timeline);
+}
+.step {
+    --step-ink: var(--muted);
+    position: relative;
+    margin: 6px 0 6px 18px;
+    border: 1px solid var(--flow-line);
+    border-radius: 7px;
+    background: var(--surface);
+}
+.step[data-state='good'] {
+    --step-ink: var(--good);
+}
+.step[data-state='bad'] {
+    --step-ink: var(--bad);
+}
+.step[data-state='cached'] {
+    --step-ink: var(--flow-violet);
+}
+.step[data-state='live'] {
+    --step-ink: var(--flow-blue);
+}
+.step::before {
+    content: '';
+    position: absolute;
+    left: -18px;
+    top: 16px;
+    height: 5px;
+    width: 5px;
+    border: 1px solid var(--step-ink);
+    border-radius: 50%;
+    background: var(--vscode-editor-background);
+}
+.step:is([data-state='bad'], [data-state='live'])::before {
+    background: var(--step-ink);
+    box-shadow: 0 0 6px color-mix(in srgb, var(--step-ink) 65%, transparent);
+}
+.step[open] {
+    border-color: color-mix(in srgb, var(--step-ink) 53%, var(--flow-line));
+    background: linear-gradient(
+        110deg,
+        color-mix(in srgb, var(--step-ink) 6%, var(--surface)),
+        var(--surface) 70%
+    );
+}
+.step summary {
+    cursor: pointer;
+    padding: 8px;
+    display: grid;
+    grid-template-columns: 12px minmax(0, 1fr) minmax(78px, auto) minmax(56px, auto);
+    gap: 8px;
+    align-items: center;
+    list-style: none;
+    border-radius: 6px;
+}
+.step summary::-webkit-details-marker {
+    display: none;
+}
+.step summary::before {
+    content: '›';
+    color: var(--muted);
+    text-align: center;
+    font-size: 17px;
+    line-height: 1;
+    transition: transform 0.15s ease;
+}
+.step[open] summary::before {
+    transform: rotate(90deg);
+}
+.step summary:hover {
+    background: var(--vscode-list-hoverBackground);
+}
+.step-name {
+    font-family: var(--mono);
+    overflow-wrap: anywhere;
+}
+.duration,
+.number {
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+}
+.duration {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+}
+.duration meter {
+    display: none;
+    appearance: none;
+    width: clamp(37px, 7vw, 92px);
+    height: 4px;
+    border: 0;
+}
+.duration meter::-webkit-meter-bar {
+    height: 4px;
+    border: 0;
+    border-radius: 2px;
+    background: var(--flow-line);
+}
+.duration meter::-webkit-meter-optimum-value {
+    background: var(--step-ink);
+    border-radius: 2px;
+}
+.step-body {
+    margin: 2px 11px 12px 28px;
+    display: grid;
+    gap: 9px;
+}
+.step[open] .step-body {
+    animation: reveal-details 0.18s ease-out;
+}
+@keyframes reveal-details {
+    from {
+        opacity: 0.3;
+        transform: translateY(-2px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+.step-info {
+    gap: 5px 16px;
+    overflow-wrap: anywhere;
+}
+.step-info dt,
+.step-info dd {
+    display: inline;
+    margin: 0 4px 0 0;
+    font-size: 12px;
+}
+.failure {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--bad);
+    font-size: 12px;
+    padding: 8px 10px;
+    margin: 0;
+    background: color-mix(in srgb, var(--bad) 6%, var(--vscode-editor-background));
+    border-left: 2px solid currentColor;
+    border-radius: 0 4px 4px 0;
+}
+.metrics {
+    width: 100%;
+    table-layout: fixed;
+    border-collapse: collapse;
+    text-align: left;
+}
+.metrics td,
+.metrics th {
+    padding: 8px 4px;
+    overflow-wrap: anywhere;
+    border-bottom: 1px solid var(--flow-line);
+}
+.metrics th {
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 500;
+}
+.asset {
+    display: grid;
+    gap: 3px;
+    border-bottom: 1px solid var(--flow-line);
+    padding: 9px 2px;
+    overflow-wrap: anywhere;
+}
+.asset strong {
+    font-family: var(--mono);
+    font-weight: 550;
+}
+.asset code {
+    font-size: 11px;
+}
+.empty {
+    padding-inline: 2px;
+}
+@media (min-width: 660px) {
+    .duration meter {
+        display: inline-block;
+    }
+    .duration span {
+        min-width: 50px;
+    }
+}
+@media (max-width: 620px) {
+    #facts {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+@media (max-width: 420px) {
+    .run-page {
+        padding: 10px;
+    }
+    .run-hero {
+        padding: 10px;
+    }
+    .run-head {
+        gap: 8px;
+    }
+    .tabs {
+        gap: 8px;
+    }
+    #facts {
+        margin: 9px 0;
+    }
+    #facts > div {
+        padding: 6px 9px;
+    }
+    .step summary {
+        grid-template-columns: 10px minmax(0, 1fr) auto;
+        gap: 4px;
+    }
+    .step summary .duration {
+        grid-column: 2/-1;
+        justify-content: start;
+        text-align: left;
+        font-size: 11px;
+    }
+}
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) :is(.run-hero, .step, .failure, #facts > div) {
+    background: var(--vscode-editor-background);
+    box-shadow: none;
+}
+.asset-list {
+    display: grid;
+    gap: 8px;
+}
+details.asset {
+    display: block;
+    padding: 0;
+    border: 1px solid var(--flow-line);
+    border-radius: 8px;
+}
+.asset summary {
+    cursor: pointer;
+    padding: 10px 12px;
+}
+.asset summary strong {
+    color: var(--vscode-editor-foreground);
+    margin-inline-end: 10px;
+}
+.asset summary code {
+    display: block;
+    padding: 4px 0 0 15px;
+    overflow-wrap: anywhere;
+}
+.asset[open] summary {
+    border-bottom: 1px solid var(--flow-line);
+}
+.asset-detail {
+    padding: 12px;
+}
+.asset-detail h3 {
+    margin: 12px 0 6px;
+}
+.artifact-facts,
+.curves {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+    gap: 8px;
+}
+.artifact-facts {
+    margin: 0;
+}
+.artifact-facts dt,
+.curve small {
+    color: var(--muted);
+    font-size: 11px;
+}
+.artifact-facts dd {
+    margin: 2px 0;
+    overflow-wrap: anywhere;
+}
+.curve {
+    margin: 0;
+    border: 1px solid var(--flow-line);
+    border-radius: 8px;
+    padding: 9px;
+    color: var(--flow-blue);
+}
+.curve:nth-child(even) {
+    color: var(--flow-violet);
+}
+.curve figcaption {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px;
+}
+.curve svg {
+    display: block;
+    width: 100%;
+    height: 60px;
+}
+.curve .series {
+    vector-effect: non-scaling-stroke;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.75;
+}
+.curve .gridline {
+    fill: none;
+    stroke: var(--flow-line);
+    stroke-width: 0.6;
+}
+.curve .last-point {
+    fill: currentColor;
+}
+.profile-table {
+    max-width: 100%;
+    overflow-x: auto;
+}
+.asset-value {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}

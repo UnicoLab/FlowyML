@@ -1,8 +1,6 @@
 """Pipeline execution CLI commands."""
 
-import importlib.util
-import sys
-from pathlib import Path
+from contextlib import nullcontext
 from typing import Any
 
 
@@ -13,6 +11,7 @@ def run_pipeline(
     dry_run: bool = False,
     context_params: dict[str, Any] | None = None,
     debug: bool = False,
+    entrypoint: tuple[str, Any] | None = None,
     **kwargs,
 ) -> dict[str, Any]:
     """Run a pipeline by name.
@@ -24,66 +23,73 @@ def run_pipeline(
         dry_run: If ``True``, validate without executing.
         context_params: Context parameters to override.
         debug: Enable debug mode.
+        entrypoint: Previously resolved module and pipeline, if provided.
         **kwargs: Additional arguments passed to ``pipeline.run``.
 
     Returns:
         Dictionary with run results.
     """
-    # Try to find pipeline file
-    pipeline_paths = [
-        Path(f"pipelines/{pipeline_name}.py"),
-        Path(f"{pipeline_name}.py"),
-        Path(f"pipelines/{pipeline_name}_pipeline.py"),
-    ]
+    from flowyml.core.entrypoint import run_pipeline_entrypoint
+    from flowyml_light._entrypoint import load_reference
 
-    pipeline_file = None
-    for path in pipeline_paths:
-        if path.exists():
-            pipeline_file = path
-            break
-
-    if pipeline_file is None:
-        raise FileNotFoundError(
-            f"Pipeline '{pipeline_name}' not found. Looked in:\n" + "\n".join(f"  - {p}" for p in pipeline_paths),
-        )
-
-    # Load pipeline module
-    spec = importlib.util.spec_from_file_location(pipeline_name, pipeline_file)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not load pipeline from {pipeline_file}")
-
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[pipeline_name] = module
-    spec.loader.exec_module(module)
-
-    # Get pipeline
-    if hasattr(module, "create_pipeline"):
-        pipeline = module.create_pipeline()
-    elif hasattr(module, "pipeline"):
-        pipeline = module.pipeline
-    else:
-        raise AttributeError(
-            "Pipeline module must define 'create_pipeline()' function or 'pipeline' variable",
-        )
-
-    # Override context parameters
-    if context_params:
-        for key, value in context_params.items():
-            setattr(pipeline.context, key, value)
-
-    # Run pipeline — pass stack, env, and dry_run through the unified API.
-    # The Pipeline.run() method handles resolution internally.
-    result = pipeline.run(
-        stack=stack,
-        env=env,
-        dry_run=dry_run,
-        debug=debug,
+    options = {
         **kwargs,
-    )
+        "stack": stack,
+        "env": env,
+        "dry_run": dry_run,
+        "debug": debug,
+        "context": {**(kwargs.get("context") or {}), **(context_params or {})},
+    }
+    reference = nullcontext(entrypoint) if entrypoint is not None else load_reference(pipeline_name, preview=dry_run)
+    with reference as (source, exported):
+        result = run_pipeline_entrypoint(exported, source, options, dry_run=dry_run)
 
     return {
         "run_id": result.run_id,
         "status": result.state,
+        "remote_job_id": result.remote_job_id,
+        "run_file_id": getattr(result, "run_file_id", None),
+        "error": next((step.error for step in result.step_results.values() if step.error), None),
         "duration": getattr(result, "duration_seconds", None),
         "outputs": getattr(result, "outputs", None),
     }
+
+
+def execute_sdk_command(args, source, job, inputs):
+    """Bridge the common console to SDK validation, submission and live monitoring."""
+    import json
+
+    import click
+
+    from flowyml.cli.main import execute_run_command
+    from flowyml.core.entrypoint import run_pipeline_entrypoint
+
+    try:
+        if args.command == "inspect":
+            result = run_pipeline_entrypoint(job, source, {}, dry_run=True)
+            print(json.dumps(result.plan, indent=2, default=str))
+        else:
+            if args.tui or args.cache_dir is not None or args.no_cache:
+                raise click.UsageError(
+                    "--tui, --cache-dir and --no-cache apply to a local artifact job",
+                )
+            options = {"inputs": inputs} if inputs is not None else {}
+            execute_run_command(
+                args.pipeline,
+                args.stack,
+                args.env,
+                args.dry_run,
+                args.context,
+                args.debug,
+                args.retry,
+                args.follow,
+                args.timeout,
+                entrypoint=(source, job),
+                **options,
+            )
+    except click.ClickException as exc:
+        exc.show()
+        return exc.exit_code
+    except click.Abort:
+        return 1
+    return 0

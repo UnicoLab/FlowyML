@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { fetchApi } from '../utils/api';
+import { fetchProjectData, scopedPath } from '../utils/projectData';
 import {
     Layers,
     Calendar,
@@ -21,6 +22,7 @@ import { Badge } from './ui/Badge';
 import { Button } from './ui/Button';
 import { formatDate } from '../utils/date';
 import { Link } from 'react-router-dom';
+import { runPath } from '../utils/runPath';
 import { motion } from 'framer-motion';
 import { StatusBadge } from './ui/ExecutionStatus';
 import { ProjectSelector } from './ProjectSelector';
@@ -32,37 +34,32 @@ export function PipelineDetailsPanel({ pipeline, onClose, onProjectUpdate }) {
     const [currentProject, setCurrentProject] = useState(pipeline?.project);
     const toast = useToast();
 
+    const [error, setError] = useState(null);
     useEffect(() => {
-        if (pipeline) {
-            fetchRuns();
-            setCurrentProject(pipeline.project);
-        }
-    }, [pipeline]);
-
-    const fetchRuns = async () => {
+        if (!pipeline) return;
+        const controller = new AbortController();
+        const query = { pipeline_name: pipeline.name, limit: 50 };
+        if (!pipeline.project) query.unassigned = 'true';
+        const url = scopedPath('/api/runs/', pipeline.project, query);
         setLoading(true);
-        try {
-            const url = `/api/runs?pipeline=${encodeURIComponent(pipeline.name)}&limit=50`;
-            const res = await fetchApi(url);
-            const data = await res.json();
-            setRuns(data.runs || []);
-        } catch (error) {
-            console.error('Failed to fetch runs:', error);
-            toast.error(`Failed to load pipeline runs: ${error.message}`);
-        } finally {
-            setLoading(false);
-        }
-    };
+        setError(null);
+        fetchProjectData(url, controller.signal)
+            .then(data => { if (!controller.signal.aborted) setRuns(data.runs || []); })
+            .catch(err => { if (!controller.signal.aborted) setError(err.message); })
+            .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+        return () => controller.abort();
+    }, [pipeline]);
 
     const handleProjectUpdate = async (newProject) => {
         try {
-            await fetchApi(`/api/pipelines/${pipeline.name}/project`, {
+            const response = await fetchApi(`/api/pipelines/${encodeURIComponent(pipeline.name)}/project`, {
                 method: 'PUT',
                 headers: {
                     'Content-Type': 'application/json',
                 },
-                body: JSON.stringify({ project_name: newProject })
+                body: JSON.stringify({ project_name: newProject, source_project: pipeline.project ?? null })
             });
+            if (!response.ok) throw new Error((await response.json()).detail || response.statusText);
             setCurrentProject(newProject);
             toast.success(`Pipeline assigned to project: ${newProject}`);
             // Trigger parent component refresh to update the pipelines list
@@ -158,7 +155,8 @@ export function PipelineDetailsPanel({ pipeline, onClose, onProjectUpdate }) {
                         <PlayCircle size={18} className="text-slate-400" />
                         Recent Executions
                     </h3>
-                    <Link to={`/runs?pipeline=${encodeURIComponent(pipeline.name)}`}>
+                    <Link to={scopedPath('/runs', pipeline.project, pipeline.project
+                        ? { pipeline: pipeline.name } : { pipeline: pipeline.name, unassigned: 'true' })}>
                         <Button variant="ghost" size="sm" className="text-primary-600">
                             View All Runs <ArrowRight size={16} className="ml-1" />
                         </Button>
@@ -166,6 +164,7 @@ export function PipelineDetailsPanel({ pipeline, onClose, onProjectUpdate }) {
                 </div>
 
                 <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50 dark:bg-slate-900/50">
+                    {error && <p role="alert" className="p-3 text-red-600">{error}</p>}
                     {loading ? (
                         <div className="flex justify-center py-8">
                             <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary-600"></div>
@@ -176,7 +175,7 @@ export function PipelineDetailsPanel({ pipeline, onClose, onProjectUpdate }) {
                         </div>
                     ) : (
                         runs.map(run => (
-                            <Link key={run.run_id} to={`/runs/${run.run_id}`}>
+                            <Link key={run.run_id} to={runPath(run.run_id, run.project)}>
                                 <motion.div
                                     initial={{ opacity: 0, y: 10 }}
                                     animate={{ opacity: 1, y: 0 }}

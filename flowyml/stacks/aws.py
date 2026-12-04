@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import subprocess
-import uuid
 from pathlib import Path
 from typing import Any
 
@@ -156,6 +155,31 @@ class ECRContainerRegistry(ContainerRegistry):
         }
 
 
+def _artifact_location(pipeline):
+    store = getattr(getattr(pipeline, "stack", None), "artifact_store", None)
+    if isinstance(store, S3ArtifactStore) and store.bucket_name:
+        return {"artifact_root": f"s3://{store.bucket_name}/{store.prefix}".rstrip("/")}
+    return {}
+
+
+def _batch_memory_mib(memory):
+    """Batch accepts whole MiB, while stack resource declarations use quantities."""
+    import math
+    import re
+    from decimal import Decimal
+
+    value = str(memory)
+    if value.isdigit():
+        return value
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([KMGT])(iB?|B)?", value)
+    if not match:
+        raise ValueError(f"Invalid AWS Batch memory quantity {memory!r}")
+    number, unit, suffix = match.groups()
+    base = 1024 if suffix in {"i", "iB"} else 1000
+    byte_count = Decimal(number) * base ** ("KMGT".index(unit) + 1)
+    return str(math.ceil(byte_count / (1024**2)))
+
+
 @register_component(name="aws_batch")
 class AWSBatchOrchestrator(RemoteOrchestrator):
     """Submit Flow yML jobs to AWS Batch."""
@@ -200,27 +224,30 @@ class AWSBatchOrchestrator(RemoteOrchestrator):
             SubmissionResult with job ID and optional wait function.
         """
         from flowyml.core.submission_result import SubmissionResult
-        import time
 
         client = self._client()
-        job_name = kwargs.get("job_name") or f"{pipeline.name}-{getattr(pipeline, 'run_id', uuid.uuid4().hex)[:8]}"
+        job_name = kwargs.get("job_name") or f"{pipeline.name}-{run_id[:8]}"
 
-        env = [
-            {"name": "FLOWYML_PIPELINE_NAME", "value": pipeline.name},
-            {"name": "FLOWYML_RUN_ID", "value": getattr(pipeline, "run_id", uuid.uuid4().hex)},
-        ]
-        if docker_config and docker_config.env_vars:
-            for key, value in docker_config.env_vars.items():
-                env.append({"name": key, "value": value})
+        environment = dict(docker_config.env_vars or {}) if docker_config else {}
+        environment.update(FLOWYML_PIPELINE_NAME=pipeline.name, FLOWYML_RUN_ID=run_id)
+        environment.setdefault("PYTHONUNBUFFERED", "1")
+        module = kwargs.get("pipeline_module") or getattr(pipeline, "_source_module", None)
+        if module:
+            environment.update(FLOWYML_PIPELINE_MODULE=module, FLOWYML_STEP_NAMES="*")
+        if context:
+            import json
 
-        container_overrides: dict[str, Any] = {"environment": env}
-        if docker_config and docker_config.image:
-            container_overrides["command"] = ["python", "-m", "flowyml.cli.run"]
+            environment["FLOWYML_CONTEXT"] = json.dumps(context)
+
+        container_overrides = {"environment": [{"name": key, "value": value} for key, value in environment.items()]}
+        if docker_config and (docker_config.command or docker_config.args):
+            container_overrides["command"] = [*(docker_config.command or []), *(docker_config.args or [])]
+        # An image alone does not override the command in the Batch job definition.
 
         if resources:
             container_overrides["resourceRequirements"] = [
-                {"type": "VCPU", "value": resources.cpu},
-                {"type": "MEMORY", "value": resources.memory.replace("Gi", "")},
+                {"type": "VCPU", "value": str(resources.cpu)},
+                {"type": "MEMORY", "value": _batch_memory_mib(resources.memory)},
             ]
             if resources.gpu:
                 container_overrides["resourceRequirements"].append(
@@ -236,22 +263,13 @@ class AWSBatchOrchestrator(RemoteOrchestrator):
         )
         job_id = response["jobId"]
 
-        # Create wait function
-        def wait_for_completion():
-            """Poll job status until completion."""
-            while True:
-                status = self.get_run_status(job_id)
-                if status.is_finished:
-                    if not status.is_successful:
-                        raise RuntimeError(f"AWS Batch job {job_id} failed with status: {status}")
-                    break
-                time.sleep(10)  # Poll every 10 seconds
-
         return SubmissionResult(
             job_id=job_id,
-            wait_for_completion=wait_for_completion,
+            poll_status=lambda: self.get_run_status(job_id),
+            poll_interval=10,
             metadata={
                 "platform": "aws_batch",
+                **_artifact_location(pipeline),
                 "region": self.region,
                 "job_queue": self.job_queue,
                 "job_name": job_name,
@@ -273,10 +291,13 @@ class AWSBatchOrchestrator(RemoteOrchestrator):
         try:
             response = client.describe_jobs(jobs=[job_id])
             if not response.get("jobs"):
-                return ExecutionStatus.FAILED
+                raise LookupError(f"AWS Batch job {job_id} was not found")
 
             job = response["jobs"][0]
             status = job.get("status", "UNKNOWN")
+
+            if status == "FAILED" and (job.get("isCancelled") or job.get("isTerminated")):
+                return ExecutionStatus.CANCELLED
 
             # Map AWS Batch status to ExecutionStatus
             status_map = {
@@ -290,47 +311,7 @@ class AWSBatchOrchestrator(RemoteOrchestrator):
             }
             return status_map.get(status, ExecutionStatus.RUNNING)
         except Exception as e:
-            print(f"Error fetching job status: {e}")
-            return ExecutionStatus.FAILED
-
-    def get_run_logs(self, job_id: str) -> str:
-        """Get logs for an AWS Batch job.
-
-        Args:
-            job_id: The job ID.
-
-        Returns:
-            String containing the logs.
-        """
-        import boto3
-
-        try:
-            client = self._client()
-            response = client.describe_jobs(jobs=[job_id])
-
-            if not response.get("jobs"):
-                return "Job not found."
-
-            job = response["jobs"][0]
-            if "container" not in job or "logStreamName" not in job["container"]:
-                # Job might not have started yet or failed before logging
-                return "Logs not available yet (no log stream)."
-
-            log_stream_name = job["container"]["logStreamName"]
-            logs_client = boto3.client("logs", region_name=self.region)
-
-            log_events = logs_client.get_log_events(
-                logGroupName="/aws/batch/job",
-                logStreamName=log_stream_name,
-                limit=100,
-                startFromHead=False,
-            )
-
-            messages = [event["message"] for event in log_events.get("events", [])]
-            return "\n".join(messages) if messages else "No log messages found."
-
-        except Exception as e:
-            return f"Failed to fetch logs: {e}"
+            raise RuntimeError(f"Could not read AWS Batch job {job_id}: {e}") from e
 
     def stop_run(self, job_id: str, graceful: bool = True) -> None:
         """Stop an AWS Batch job.
@@ -416,13 +397,19 @@ class SageMakerOrchestrator(RemoteOrchestrator):
         instance_type = (
             kwargs.get("instance_type") or (resources.machine_type if resources else None) or self.default_instance_type
         )
-        instance_count = (
-            kwargs.get("instance_count")
-            or (resources.gpu_count if resources and resources.gpu_count else None)
-            or self.default_instance_count
-        )
+        instance_count = kwargs.get("instance_count")
+        if instance_count is None:
+            instance_count = self.default_instance_count
+        if not isinstance(instance_count, int) or isinstance(instance_count, bool) or instance_count < 1:
+            raise ValueError("SageMaker instance_count must be a positive integer")
 
-        job_name = kwargs.get("job_name") or f"{pipeline.name}-{getattr(pipeline, 'run_id', uuid.uuid4().hex)[:8]}"
+        import hashlib
+        import re
+
+        # SageMaker job names are unique in the region. Run IDs can share long prefixes.
+        suffix = hashlib.sha256(f"{pipeline.name}\0{run_id}".encode()).hexdigest()[:16]
+        prefix = re.sub(r"[^a-zA-Z0-9]+", "-", pipeline.name).strip("-") or "flowyml"
+        job_name = kwargs.get("job_name") or f"{prefix[: 62 - len(suffix)].rstrip('-')}-{suffix}"
         training_input_s3 = kwargs.get("input_s3_uri")
         output_path = kwargs.get("output_s3_uri") or self.output_path
         if not output_path:
@@ -430,6 +417,11 @@ class SageMakerOrchestrator(RemoteOrchestrator):
 
         create_kwargs = {
             "TrainingJobName": job_name,
+            "Environment": {
+                **(docker_config.env_vars if docker_config else {}),
+                "FLOWYML_RUN_ID": run_id,
+                "PYTHONUNBUFFERED": "1",
+            },
             "AlgorithmSpecification": {
                 "TrainingImage": training_image,
                 "TrainingInputMode": "File",
@@ -443,6 +435,11 @@ class SageMakerOrchestrator(RemoteOrchestrator):
             },
             "StoppingCondition": {"MaxRuntimeInSeconds": kwargs.get("max_runtime", 3600 * 24)},
         }
+
+        if docker_config and docker_config.command:
+            create_kwargs["AlgorithmSpecification"]["ContainerEntrypoint"] = docker_config.command
+        if docker_config and docker_config.args:
+            create_kwargs["AlgorithmSpecification"]["ContainerArguments"] = docker_config.args
 
         if training_input_s3:
             create_kwargs["InputDataConfig"] = [
@@ -465,26 +462,17 @@ class SageMakerOrchestrator(RemoteOrchestrator):
 
         # Return Submission Result
         from flowyml.core.submission_result import SubmissionResult
-        import time
 
         job_id = job_name
 
-        # Create wait function
-        def wait_for_completion():
-            """Poll training job status until completion."""
-            while True:
-                status = self.get_run_status(job_id)
-                if status.is_finished:
-                    if not status.is_successful:
-                        raise RuntimeError(f"SageMaker job {job_id} failed with status: {status}")
-                    break
-                time.sleep(15)  # Poll every 15 seconds
-
         return SubmissionResult(
             job_id=job_id,
-            wait_for_completion=wait_for_completion,
+            poll_status=lambda: self.get_run_status(job_id),
+            poll_interval=15,
             metadata={
                 "platform": "sagemaker",
+                **_artifact_location(pipeline),
+                "output_s3_uri": output_path,
                 "region": self.region,
                 "instance_type": instance_type,
                 "job_name": job_name,
@@ -557,54 +545,7 @@ class SageMakerOrchestrator(RemoteOrchestrator):
             }
             return status_map.get(status, ExecutionStatus.RUNNING)
         except Exception as e:
-            print(f"Error fetching training job status: {e}")
-            return ExecutionStatus.FAILED
-
-    def get_run_logs(self, job_id: str) -> str:
-        """Get logs for a SageMaker training job.
-
-        Args:
-            job_id: The training job name.
-
-        Returns:
-            String containing the logs.
-        """
-        import boto3
-
-        try:
-            self._client()
-            logs_client = boto3.client("logs", region_name=self.region)
-
-            # SageMaker logs to /aws/sagemaker/TrainingJobs
-            log_group_name = "/aws/sagemaker/TrainingJobs"
-
-            # Find log stream
-            # Streams are usually like <job_name>/algo-1-123456789
-            streams = logs_client.describe_log_streams(
-                logGroupName=log_group_name,
-                logStreamNamePrefix=job_id,
-                orderBy="LastEventTime",
-                descending=True,
-                limit=1,
-            )
-
-            if not streams.get("logStreams"):
-                return "No log streams found for this job."
-
-            log_stream_name = streams["logStreams"][0]["logStreamName"]
-
-            log_events = logs_client.get_log_events(
-                logGroupName=log_group_name,
-                logStreamName=log_stream_name,
-                limit=100,
-                startFromHead=False,
-            )
-
-            messages = [event["message"] for event in log_events.get("events", [])]
-            return "\n".join(messages) if messages else "No log messages found."
-
-        except Exception as e:
-            return f"Failed to fetch logs: {e}"
+            raise RuntimeError(f"Could not read SageMaker training job {job_id}: {e}") from e
 
     def stop_run(self, job_id: str, graceful: bool = True) -> None:
         """Stop a SageMaker training job.

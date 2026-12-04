@@ -7,6 +7,7 @@ files left by parallel xdist workers leak into other tests.
 """
 
 import os
+import shutil
 import tempfile
 
 import pytest
@@ -39,6 +40,12 @@ def _isolate_cache_dir_per_worker(request):
                 os.environ.pop("FLOWYML_CACHE_DIR", None)
             else:
                 os.environ["FLOWYML_CACHE_DIR"] = previous
+
+
+@pytest.fixture(scope="session")
+def source_pythonpath(pytestconfig):
+    """Run subprocesses with the same SDK and runtime source roots as pytest."""
+    return os.pathsep.join(map(str, pytestconfig.getini("pythonpath")))
 
 
 @pytest.fixture(autouse=True)
@@ -105,7 +112,6 @@ def _reset_all():
     # in one test being served from cache in another test expecting 0.85)
     try:
         from flowyml.utils.config import get_config
-        import shutil
 
         cache_dir = get_config().cache_dir
         if cache_dir.exists():

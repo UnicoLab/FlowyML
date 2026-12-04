@@ -298,8 +298,7 @@ class DatabricksBackendAdapter:
                             cluster.cluster_id,
                             state,
                         )
-                        context.metadata = context.metadata or {}
-                        context.metadata["databricks_cluster_id"] = cluster.cluster_id
+                        context.config["databricks_cluster_id"] = cluster.cluster_id
                         return
                     elif state and str(state).upper() == "TERMINATED":
                         # Restart terminated cluster
@@ -309,8 +308,7 @@ class DatabricksBackendAdapter:
                             cluster.cluster_id,
                         )
                         client.clusters.start(cluster.cluster_id)
-                        context.metadata = context.metadata or {}
-                        context.metadata["databricks_cluster_id"] = cluster.cluster_id
+                        context.config["databricks_cluster_id"] = cluster.cluster_id
                         return
         except Exception as exc:
             logger.warning("Could not list existing clusters: %s", exc)
@@ -338,15 +336,14 @@ class DatabricksBackendAdapter:
                 create_kwargs["docker_image"] = runtime_config["docker_image"]
 
             response = client.clusters.create(**create_kwargs)
-            cluster_id = getattr(response, "cluster_id", str(response))
+            cluster_id = getattr(response, "response", response).cluster_id
 
             logger.info(
                 "Created Databricks cluster '%s' (id=%s).",
                 cluster_name,
                 cluster_id,
             )
-            context.metadata = context.metadata or {}
-            context.metadata["databricks_cluster_id"] = cluster_id
+            context.config["databricks_cluster_id"] = cluster_id
 
         except Exception as exc:
             raise RuntimeError(
@@ -376,7 +373,7 @@ class DatabricksBackendAdapter:
         _require_databricks()
 
         client = self._get_client()
-        cluster_id = (context.metadata or {}).get("databricks_cluster_id")
+        cluster_id = context.config.get("databricks_cluster_id")
 
         run_name = f"flowyml-{context.pipeline_name}-{context.run_id[:8]}"
 
@@ -384,24 +381,28 @@ class DatabricksBackendAdapter:
             # Build task configuration
             # Serialize the pipeline graph for remote execution
 
-            graph_payload = str(graph) if not isinstance(graph, str) else graph
-
+            module = (
+                context.config.get("pipeline_module")
+                or getattr(graph, "_source_module", None)
+                or f"pipelines.{context.pipeline_name}"
+            )
+            names = ",".join(step.name for step in getattr(graph, "steps", [])) or "*"
             submit_kwargs: dict[str, Any] = {
                 "run_name": run_name,
                 "tasks": [
                     {
                         "task_key": "flowyml_pipeline",
-                        "description": f"FlowyML pipeline: {context.pipeline_name}",
                         "python_wheel_task": {
                             "package_name": "flowyml",
-                            "entry_point": "run_pipeline",
+                            "entry_point": "flowyml",
                             "parameters": [
-                                "--pipeline-name",
-                                context.pipeline_name,
+                                "step-runner",
+                                "--pipeline",
+                                module,
+                                "--steps",
+                                names,
                                 "--run-id",
                                 context.run_id,
-                                "--graph",
-                                graph_payload[:1000],  # Truncate for safety
                             ],
                         },
                     },
@@ -412,8 +413,11 @@ class DatabricksBackendAdapter:
             if cluster_id:
                 submit_kwargs["tasks"][0]["existing_cluster_id"] = cluster_id
 
+            from databricks.sdk.service.jobs import SubmitTask
+
+            submit_kwargs["tasks"] = [SubmitTask.from_dict(task) for task in submit_kwargs["tasks"]]
             response = client.jobs.submit(**submit_kwargs)
-            run_id = str(getattr(response, "run_id", response))
+            run_id = str(getattr(response, "response", response).run_id)
 
             logger.info(
                 "Submitted Databricks job run '%s' (run_id=%s, cluster=%s).",
@@ -429,9 +433,10 @@ class DatabricksBackendAdapter:
                 metadata={
                     "run_name": run_name,
                     "cluster_id": cluster_id,
+                    "workspace_host": client.config.host,
                     "pipeline_name": context.pipeline_name,
                 },
-            )
+            ).record_submission(context)
 
         except Exception as exc:
             raise RuntimeError(
@@ -463,8 +468,8 @@ class DatabricksBackendAdapter:
 
         try:
             run = client.jobs.get_run(int(run_id))
-            life_cycle_state = str(getattr(run.state, "life_cycle_state", "PENDING")).upper()
-            result_state = str(getattr(run.state, "result_state", "")).upper()
+            life_cycle_state = getattr(run.state.life_cycle_state, "value", run.state.life_cycle_state)
+            result_state = getattr(run.state.result_state, "value", run.state.result_state)
 
             if life_cycle_state in ("PENDING", "RUNNING", "BLOCKED"):
                 mapped = RunStatus.RUNNING
@@ -514,31 +519,17 @@ class DatabricksBackendAdapter:
         """
         _require_databricks()
 
-        client = self._get_client()
+        from flowyml.ui.backend.cloud_providers import DatabricksProvider
+        from flowyml.ui.backend.provider_errors import open_log_client
+        from flowyml.ui.backend.run_logs import job_log_messages
 
-        try:
-            output = client.jobs.get_run_output(int(run_id))
-
-            # Yield notebook output if available
-            if hasattr(output, "notebook_output") and output.notebook_output:
-                result = getattr(output.notebook_output, "result", None)
-                if result:
-                    yield f"[notebook] {result}"
-
-            # Yield logs
-            if hasattr(output, "logs") and output.logs:
-                yield from output.logs.split("\n")
-
-            # Yield error info if present
-            if hasattr(output, "error") and output.error:
-                yield f"[ERROR] {output.error}"
-            if hasattr(output, "error_trace") and output.error_trace:
-                yield f"[TRACE] {output.error_trace}"
-
-        except Exception as exc:
-            raise RuntimeError(
-                f"Failed to retrieve logs for Databricks run '{run_id}': {exc}",
-            ) from exc
+        provider = DatabricksProvider()
+        provider.client = open_log_client(self._get_client, interval=2)
+        scope = {"platform": "databricks", "workspace_host": provider.client.config.host}
+        for event in job_log_messages(provider, run_id, scope, interval=2):
+            if not event["is_finished"]:
+                step = event.get("step")
+                yield f"[{step}] {event['message']}" if step else event["message"]
 
     def cancel(self, run_id: str) -> None:
         """Cancel a Databricks job run.

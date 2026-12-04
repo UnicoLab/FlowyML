@@ -15,7 +15,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    POETRY_VERSION=1.8.2 \
+    POETRY_VERSION=2.1.2 \
     POETRY_HOME="/opt/poetry" \
     POETRY_VIRTUALENVS_CREATE=false \
     POETRY_NO_INTERACTION=1
@@ -38,13 +38,16 @@ RUN curl -sSL https://install.python-poetry.org | python3 - \
 
 # Copy only dependency files first (better layer caching)
 COPY pyproject.toml poetry.lock ./
+COPY runtime/pyproject.toml runtime/README.md runtime/LICENSE ./runtime/
+COPY light/pyproject.toml light/README.md light/LICENSE ./light/
 
 # Install dependencies only (no dev dependencies for production)
 RUN poetry install --only main --no-root --no-directory
 
 # Copy application source
-COPY README.md ./
+COPY README.md LICENSE alembic.ini ./
 COPY flowyml ./flowyml
+COPY runtime ./runtime
 
 # Install the application package
 RUN poetry install --only main
@@ -82,6 +85,8 @@ COPY --from=builder /usr/local/bin /usr/local/bin
 
 # Copy application code
 COPY --from=builder /build/flowyml ./flowyml
+COPY --from=builder /build/runtime ./runtime
+COPY --from=builder /build/alembic.ini ./
 COPY --from=builder /build/README.md ./
 
 # Create data directories with correct permissions

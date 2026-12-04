@@ -20,7 +20,7 @@ RUN pip install --upgrade pip && \
     pip install --no-cache-dir -r /tmp/requirements.txt
 
 # Install flowyml
-RUN pip install flowyml
+RUN pip install "flowyml[basic]"
 
 # Copy application code
 COPY . /app

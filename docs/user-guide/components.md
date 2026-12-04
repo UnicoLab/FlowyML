@@ -527,7 +527,7 @@ readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.8"
 dependencies = [
-    "flowyml>=0.1.0",
+    "flowyml[basic]>=0.1.0",
     "apache-airflow>=2.5.0",
 ]
 

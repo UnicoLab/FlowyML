@@ -35,58 +35,52 @@ Seamlessly move from local development to Azure's secure cloud infrastructure.
 
 ---
 
-## 📦 Azure Blob Storage
+## Run a pipeline on Azure ML
 
-Store artifacts in Azure Blob Storage containers:
+Use the Azure ML workspace and compute target that execute your jobs, including jobs launched from a Foundry project backed by an Azure ML workspace. FlowyML submits a native Azure ML pipeline, records its job ID locally, and follows the child jobs for each step or execution group.
+
+Install the integration on your workstation and authenticate an identity with access to the workspace, compute, and job outputs. Install the same FlowyML build in the Azure worker environment alongside your pipeline's dependencies so its step runner understands the submitted command and output format.
 
 ```bash
-# Register an Azure stack
-flowyml stack register azure-prod \
-    --artifact-store az://my-container/flowyml-artifacts \
-    --metadata-store sqlite:///flowyml.db
+pip install "flowyml[azure]"
+az login
 ```
 
-```python
-from flowyml import Pipeline
+Add a stack to the project's `flowyml.yaml`. Set `compute` to an existing Azure ML compute target and `environment` to a registered environment version. In this example, `pipelines/train.py` exports `create_pipeline()` from the directory uploaded as `code`.
 
-# Artifacts automatically go to Azure Blob when using azure-prod stack
-pipeline = Pipeline("training")
-pipeline.run()
+```yaml
+stacks:
+  azure-training:
+    orchestrator:
+      type: azure_ml
+      subscription_id: ${AZURE_SUBSCRIPTION_ID}
+      resource_group: ${AZURE_RESOURCE_GROUP}
+      workspace_name: ${AZURE_WORKSPACE}
+      compute: cpu-cluster
+      environment: azureml:flowyml-worker:1
+      code: .
+      pipeline_module: pipelines.train:create_pipeline
 ```
 
----
-
-## 🚀 Azure ML Execution
-
-Execute steps as Azure ML Jobs on managed compute:
-
-```python
-from flowyml import Pipeline
-from flowyml.integrations.azure import AzureMLOrchestrator
-
-pipeline = Pipeline("azure_pipeline")
-
-pipeline.run(
-    orchestrator=AzureMLOrchestrator(
-        subscription_id="<subscription_id>",
-        resource_group="<resource_group>",
-        workspace_name="<workspace_name>",
-        compute_target="gpu-cluster",
-    )
-)
+```bash
+flowyml run train --stack azure-training --follow
+flowyml go -o
 ```
 
-### Azure ML Configuration
+The command streams logs until the run finishes and downloads its published outputs. To submit in the background, omit `--follow`. You can reconnect later with the FlowyML run ID printed at submission.
 
-| Parameter | Type | Description |
-|---|---|---|
-| `subscription_id` | `str` | Azure subscription ID |
-| `resource_group` | `str` | Azure resource group |
-| `workspace_name` | `str` | Azure ML workspace name |
-| `compute_target` | `str` | Compute cluster name |
-| `environment_name` | `str` | Azure ML environment (optional) |
+```bash
+flowyml logs RUN_ID --step train --follow
+flowyml sync RUN_ID --wait
+```
 
----
+The run overview shows the Azure job state, child job status and timing, and a link to Azure ML Studio. Open **Job log** for controller output or select a step's **Logs** tab for worker output. Steps assigned to the same execution group share a worker and its log. Pipelines with runtime branches, conditional steps, or dynamic subpipelines run in a single Azure worker so FlowyML can evaluate the branch against its actual inputs. The final overview records which steps ran, failed, or were skipped.
+
+Azure's `NotResponding` state means the service has missed a heartbeat. FlowyML keeps checking the job for recovery. If a completed parent is missing child results, the overview identifies the unconfirmed steps. Run `flowyml sync RUN_ID --wait` again to collect results published later. [Azure ML job states](https://learn.microsoft.com/en-us/rest/api/azureml/jobs/list?view=rest-azureml-2025-09-01#jobstatus)
+
+For pipelines opened by Azure job ID, FlowyML reads declared node names from the parent job while Azure indexes its children. If Azure has published neither a graph nor child jobs, a later sync can collect them. [Azure ML pipeline job definition](https://learn.microsoft.com/en-us/python/api/azure-ai-ml/azure.ai.ml.entities.pipelinejob?view=azure-python)
+
+FlowyML passes typed inputs and outputs between jobs through Azure ML datastore mounts. Set the orchestrator's optional `datastore` field to select a registered datastore. After a run finishes, opening its overview or running `flowyml sync` downloads published outputs and logs under the configured runs directory (`.flowyml/runs/RUN_ID/azureml/` by default). Cached files and recorded metrics remain available locally after disconnecting. For an older run saved with only a short Azure job name, use `flowyml sync RUN_ID --stack azure-training` to supply its workspace.
 
 ## 🏛️ Azure ML Model Registry
 
@@ -147,7 +141,7 @@ stack, with no pipeline code changes.
 Install the Azure extra to enable the orchestrator, Blob store, and registry:
 
 ```bash
-pip install "flowyml[azure]"   # azure-ai-ml, azure-identity, adlfs
+pip install "flowyml[azure]"   # azure-ai-ml, azure-identity, azure-storage-blob
 ```
 
 ---

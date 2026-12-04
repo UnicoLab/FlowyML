@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { fetchApi } from '../utils/api';
+import { runKey } from '../utils/runPath';
 import {
     ChevronRight,
     ChevronDown,
@@ -28,19 +29,7 @@ import { Link } from 'react-router-dom';
 import { formatDate } from '../utils/date';
 import { motion, AnimatePresence } from 'framer-motion';
 
-const StatusIcon = ({ status }) => {
-    switch (status?.toLowerCase()) {
-        case 'completed':
-        case 'success':
-            return <CheckCircle className="w-3.5 h-3.5 text-emerald-500" />;
-        case 'failed':
-            return <XCircle className="w-3.5 h-3.5 text-rose-500" />;
-        case 'running':
-            return <Activity className="w-3.5 h-3.5 text-amber-500 animate-spin" />;
-        default:
-            return <Clock className="w-3.5 h-3.5 text-slate-400" />;
-    }
-};
+import { StatusIcon } from './ui/ExecutionStatus';
 
 const TreeNode = ({
     label,
@@ -123,7 +112,7 @@ const TreeNode = ({
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                         {badge}
-                        {status && <StatusIcon status={status} />}
+                        {status && <StatusIcon status={status} size={14} />}
                         {actions}
                     </div>
                 </div>
@@ -147,6 +136,8 @@ const TreeNode = ({
 
 export function NavigationTree({
     projectId,
+    items: suppliedItems,
+    loading: suppliedLoading = false,
     onSelect,
     selectedId,
     mode = 'experiments', // experiments, pipelines, runs
@@ -155,12 +146,15 @@ export function NavigationTree({
     selectedIds = [], // Array of IDs for multi-select
     onMultiSelect // Callback for multi-select (id, checked)
 }) {
-    const [data, setData] = useState({ projects: [], items: [] });
+    const [data, setData] = useState({ items: [] });
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
     const [filter, setFilter] = useState('');
 
+    const hasSuppliedItems = suppliedItems !== undefined;
     useEffect(() => {
+        if (hasSuppliedItems) return;
+        const controller = new AbortController();
         const fetchData = async () => {
             setLoading(true);
             setError(null);
@@ -191,37 +185,30 @@ export function NavigationTree({
                         break;
                 }
 
-                const res = await fetchApi(url);
+                const res = await fetchApi(url, { signal: controller.signal });
                 if (!res.ok) {
                     throw new Error(`Failed to fetch ${mode}: ${res.statusText}`);
                 }
                 const jsonData = await res.json();
 
-                // If no project selected, we might need to fetch projects to group by
-                let projects = [];
-                if (!projectId) {
-                    // Extract unique projects from items
-                    const items = jsonData[itemsKey] || [];
-                    const projectNames = [...new Set(items.map(i => i.project).filter(Boolean))];
-                    projects = projectNames.map(name => ({ name }));
-                }
-
+                if (controller.signal.aborted) return;
                 setData({
-                    projects,
                     items: jsonData[itemsKey] || []
                 });
             } catch (error) {
+                if (controller.signal.aborted) return;
                 console.error('Failed to fetch navigation data:', error);
                 setError(error.message);
             } finally {
-                setLoading(false);
+                if (!controller.signal.aborted) setLoading(false);
             }
         };
 
         fetchData();
-    }, [projectId, mode]);
+        return () => controller.abort();
+    }, [projectId, mode, hasSuppliedItems]);
 
-    if (loading) {
+    if (hasSuppliedItems ? suppliedLoading : loading) {
         return (
             <div className={`p-4 ${className}`}>
                 <div className="animate-pulse space-y-3">
@@ -233,7 +220,7 @@ export function NavigationTree({
         );
     }
 
-    if (error) {
+    if (!hasSuppliedItems && error) {
         return (
             <div className={`p-4 text-center ${className}`}>
                 <div className="bg-red-50 dark:bg-red-900/20 p-4 rounded-lg border border-red-100 dark:border-red-800">
@@ -251,8 +238,12 @@ export function NavigationTree({
         );
     }
 
-    const filteredItems = data.items.filter(item =>
-        (item.name || item.run_id || '').toLowerCase().includes(filter.toLowerCase())
+    const query = filter.toLowerCase();
+    const items = suppliedItems ?? data.items;
+    const projectNames = [...new Set(items.map(item => item.project || null))];
+    const groupByProject = !projectId && projectNames.some(Boolean);
+    const filteredItems = items.filter(item =>
+        [item.name, item.run_id, item.pipeline_name].some(value => value?.toLowerCase().includes(query))
     );
 
     const renderExperiments = () => {
@@ -275,17 +266,17 @@ export function NavigationTree({
             />
         );
 
-        if (projectId || data.projects.length === 0) {
+        if (!groupByProject) {
             return filteredItems.map(exp => renderExperimentNode(exp, 0));
         } else {
-            return data.projects.map(proj => {
-                const projExperiments = filteredItems.filter(e => e.project === proj.name);
+            return projectNames.map(owner => {
+                const projExperiments = filteredItems.filter(e => (e.project || null) === owner);
                 if (projExperiments.length === 0) return null;
 
                 return (
                     <TreeNode
-                        key={proj.name}
-                        label={proj.name}
+                        key={JSON.stringify(owner)}
+                        label={owner || 'Unassigned'}
                         icon={Folder}
                         level={0}
                         defaultExpanded={true}
@@ -305,11 +296,11 @@ export function NavigationTree({
     const renderPipelines = () => {
         const renderPipelineNode = (pipeline, level) => (
             <TreeNode
-                key={pipeline.name}
+                key={JSON.stringify([pipeline.project, pipeline.name])}
                 label={pipeline.name}
                 icon={Layers}
                 level={level}
-                isActive={selectedId === pipeline.name}
+                isActive={selectedId === JSON.stringify([pipeline.project, pipeline.name])}
                 onClick={() => onSelect?.(pipeline)}
                 badge={
                     <span className="text-[10px] bg-slate-100 dark:bg-slate-800 text-slate-500 px-1.5 py-0.5 rounded-full">
@@ -319,17 +310,17 @@ export function NavigationTree({
             />
         );
 
-        if (projectId || data.projects.length === 0) {
+        if (!groupByProject) {
             return filteredItems.map(p => renderPipelineNode(p, 0));
         } else {
-            return data.projects.map(proj => {
-                const projPipelines = filteredItems.filter(p => p.project === proj.name);
+            return projectNames.map(owner => {
+                const projPipelines = filteredItems.filter(p => (p.project || null) === owner);
                 if (projPipelines.length === 0) return null;
 
                 return (
                     <TreeNode
-                        key={proj.name}
-                        label={proj.name}
+                        key={JSON.stringify(owner)}
+                        label={owner || 'Unassigned'}
                         icon={Folder}
                         level={0}
                         defaultExpanded={true}
@@ -344,30 +335,30 @@ export function NavigationTree({
     const renderRuns = () => {
         const renderRunNode = (run, level) => (
             <TreeNode
-                key={run.run_id}
+                key={runKey(run)}
                 label={run.name || run.run_id.slice(0, 8)}
-                subLabel={formatDate(run.created || run.start_time)}
+                subLabel={[!projectId && (run.project || 'Unassigned'), formatDate(run.created || run.start_time)].filter(Boolean).join(' · ')}
                 icon={PlayCircle}
                 level={level}
                 status={run.status}
-                isActive={selectedId === run.run_id}
+                isActive={selectedId === runKey(run)}
                 onClick={() => onSelect?.(run)}
                 checkable={selectionMode === 'multi'}
-                checked={selectedIds?.includes(run.run_id)}
-                onCheck={(checked) => onMultiSelect?.(run.run_id, checked)}
+                checked={selectedIds?.includes(runKey(run))}
+                onCheck={(checked) => onMultiSelect?.(runKey(run), checked)}
             />
         );
 
         // Group by Pipeline
-        const pipelines = [...new Set(filteredItems.map(r => r.pipeline_name).filter(Boolean))];
+        const pipelines = [...new Set(filteredItems.map(r => r.pipeline_name))];
 
         return pipelines.map(pipelineName => {
             const pipelineRuns = filteredItems.filter(r => r.pipeline_name === pipelineName);
 
             return (
                 <TreeNode
-                    key={pipelineName}
-                    label={pipelineName}
+                    key={pipelineName ?? '__unassigned__'}
+                    label={pipelineName || 'Unassigned pipeline'}
                     icon={Activity}
                     level={0}
                     defaultExpanded={true}

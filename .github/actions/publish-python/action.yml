@@ -1,0 +1,50 @@
+name: Publish FlowyML Python packages
+description: Verify the default Basic install and standalone Light install before publishing.
+inputs:
+  version:
+    required: true
+    description: Python package release version
+  basic-token:
+    required: true
+    description: PyPI token for flowyml
+  runtime-token:
+    required: false
+    description: PyPI token for flowyml-runtime when the primary token is project-scoped
+  light-token:
+    required: false
+    description: PyPI token for flowyml-light when the primary token is project-scoped
+runs:
+  using: composite
+  steps:
+    - name: Build and verify all three distributions
+      shell: bash
+      env:
+        RELEASE_VERSION: ${{ inputs.version }}
+      run: |
+        python -m pip install build tomlkit twine
+        python scripts/sync_python_version.py "$RELEASE_VERSION"
+        out=$(mktemp -d)
+        echo "FLOWYML_RELEASE_DIST=$out" >> "$GITHUB_ENV"
+        python -m build --outdir "$out/runtime" runtime
+        python -m build --outdir "$out/light" light
+        python -m build --outdir "$out/basic" .
+        python scripts/check_python_packages.py "$out/basic" "$out/light" "$out/runtime"
+        python -m twine check --strict "$out"/{basic,light,runtime}/*
+        python scripts/check_python_installs.py "$out"
+    - name: Publish the runtime, Light and Basic
+      shell: bash
+      env:
+        TWINE_USERNAME: __token__
+        BASIC_TOKEN: ${{ inputs.basic-token }}
+        RUNTIME_TOKEN: ${{ inputs.runtime-token }}
+        LIGHT_TOKEN: ${{ inputs.light-token }}
+      run: |
+        upload() {
+          python -m twine upload --non-interactive --skip-existing "$@" || {
+            sleep 10
+            python -m twine upload --non-interactive --skip-existing "$@"
+          }
+        }
+        TWINE_PASSWORD="${RUNTIME_TOKEN:-$BASIC_TOKEN}" upload "$FLOWYML_RELEASE_DIST"/runtime/*
+        TWINE_PASSWORD="${LIGHT_TOKEN:-$BASIC_TOKEN}" upload "$FLOWYML_RELEASE_DIST"/light/*
+        TWINE_PASSWORD="$BASIC_TOKEN" upload "$FLOWYML_RELEASE_DIST"/basic/*

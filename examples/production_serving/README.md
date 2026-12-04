@@ -19,7 +19,7 @@ Full walkthrough: **[docs → Train on Azure ML, Serve on OpenShift](../../docs/
 ## Quickstart (local)
 
 ```bash
-pip install flowyml fastapi uvicorn prometheus-client
+pip install "flowyml[basic]" fastapi uvicorn prometheus-client
 
 cd examples/production_serving
 

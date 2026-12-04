@@ -7,6 +7,7 @@ interactive visualization in the FlowyML dashboard.
 
 from pathlib import Path
 from datetime import datetime
+from math import isfinite
 import uuid
 
 try:
@@ -91,6 +92,8 @@ class FlowymlKerasCallback(keras.callbacks.Callback if keras else object):
             raise ImportError("Keras is not installed. Please install tensorflow or keras.")
 
         super().__init__()
+        if live_update_interval < 1:
+            raise ValueError("live_update_interval must be at least one epoch")
         self.experiment_name = experiment_name
         self.run_name = run_name or datetime.now().strftime("run_%Y%m%d_%H%M%S")
         self.project = project
@@ -178,20 +181,17 @@ class FlowymlKerasCallback(keras.callbacks.Callback if keras else object):
 
         # Accumulate training history for visualization
         if self.auto_log_history:
-            # Record epoch number (1-indexed for display)
             self._training_history["epochs"].append(epoch + 1)
-
-            # DYNAMICALLY capture ALL metrics from Keras logs
-            for metric_name, value in logs.items():
-                # Normalize metric name for consistent display
-                display_name = self._normalize_metric_name(metric_name)
-
-                # Initialize list if this is a new metric
-                if display_name not in self._training_history:
-                    self._training_history[display_name] = []
-
-                # Append the value
-                self._training_history[display_name].append(float(value))
+            count = len(self._training_history["epochs"])
+            for name, curve in self._training_history.items():
+                if name != "epochs":
+                    curve.append(None)
+            for name, value in logs.items():
+                name = self._normalize_metric_name(name)
+                if name not in self._training_history:
+                    self._training_history[name] = [None] * count
+                numeric = float(value)
+                self._training_history[name][-1] = numeric if isfinite(numeric) else None
 
             # Save live training history artifact for real-time UI updates
             if (epoch + 1) % self.live_update_interval == 0:
@@ -246,6 +246,21 @@ class FlowymlKerasCallback(keras.callbacks.Callback if keras else object):
         # Return cleaned history (only non-empty metrics)
         return {k: v for k, v in self._training_history.items() if v and len(v) > 0}
 
+    @staticmethod
+    def _metric_summary(history: dict) -> dict[str, float]:
+        summary = {}
+        for name, curve in history.items():
+            if name == "epochs":
+                continue
+            observed = [value for value in curve if value is not None]
+            if observed:
+                summary[f"final_{name}"] = observed[-1]
+                if any(term in name.lower() for term in ("loss", "mae", "mse", "error")):
+                    summary[f"best_{name}"] = min(observed)
+                elif any(term in name.lower() for term in ("acc", "f1", "precision", "recall")):
+                    summary[f"best_{name}"] = max(observed)
+        return summary
+
     def _save_live_training_history(self) -> None:
         """Save current training history as an artifact for live UI updates."""
         cleaned_history = self.get_training_history()
@@ -253,23 +268,7 @@ class FlowymlKerasCallback(keras.callbacks.Callback if keras else object):
         if not cleaned_history.get("epochs"):
             return  # Nothing to save yet
 
-        # Calculate summary metrics dynamically
-        summary_metrics = {}
-        for key, values in cleaned_history.items():
-            if key == "epochs" or not values:
-                continue
-
-            # For loss-like metrics (lower is better)
-            if "loss" in key or "mae" in key or "mse" in key or "error" in key.lower():
-                summary_metrics[f"final_{key}"] = values[-1]
-                summary_metrics[f"best_{key}"] = min(values)
-            # For accuracy-like metrics (higher is better)
-            elif "accuracy" in key or "acc" in key or "f1" in key or "precision" in key or "recall" in key:
-                summary_metrics[f"final_{key}"] = values[-1]
-                summary_metrics[f"best_{key}"] = max(values)
-            # For other metrics, just store final value
-            else:
-                summary_metrics[f"final_{key}"] = values[-1]
+        summary_metrics = self._metric_summary(cleaned_history)
 
         # Save/update the training history artifact
         self.metadata_store.save_artifact(
@@ -296,22 +295,7 @@ class FlowymlKerasCallback(keras.callbacks.Callback if keras else object):
         """Save model and finalize training history at the end of training."""
         cleaned_history = self.get_training_history()
 
-        # Calculate final metrics dynamically
-        final_metrics = {}
-        for key, values in cleaned_history.items():
-            if key == "epochs" or not values:
-                continue
-
-            # For loss-like metrics
-            if "loss" in key or "mae" in key or "mse" in key or "error" in key.lower():
-                final_metrics[f"final_{key}"] = values[-1]
-                final_metrics[f"best_{key}"] = min(values)
-            # For accuracy-like metrics
-            elif "accuracy" in key or "acc" in key or "f1" in key:
-                final_metrics[f"final_{key}"] = values[-1]
-                final_metrics[f"best_{key}"] = max(values)
-            else:
-                final_metrics[f"final_{key}"] = values[-1]
+        final_metrics = self._metric_summary(cleaned_history)
 
         # Update training history artifact with final status
         self.metadata_store.save_artifact(

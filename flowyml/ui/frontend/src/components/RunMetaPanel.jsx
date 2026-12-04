@@ -1,4 +1,5 @@
 import React from 'react';
+import { platformName } from '../utils/runStatus';
 import { Card } from './ui/Card';
 import { Badge } from './ui/Badge';
 import { Cpu, Box, Calendar, Clock, Container, Database, Tag, Cloud, ExternalLink, Globe } from 'lucide-react';
@@ -13,7 +14,7 @@ export function RunMetaPanel({ run }) {
     const dockerInfo = run.docker || {};
     const isRemote = run.is_remote === true;
     const dashboardUrl = run.dashboard_url;
-    const remotePlatform = run.remote_platform;
+    const remotePlatform = platformName(run.remote_platform);
     const cloudState = run.cloud_state;
 
     // Parse Docker image to extract registry
@@ -70,6 +71,12 @@ export function RunMetaPanel({ run }) {
                                     </span>
                                 </div>
                             )}
+                            {run.workspace_name && (
+                                <div className="flex items-center justify-between text-xs">
+                                    <span className="text-slate-500">Workspace</span>
+                                    <span className="font-mono">{run.workspace_name}</span>
+                                </div>
+                            )}
                             {run.remote_job_id && (
                                 <div className="flex flex-col gap-1">
                                     <span className="text-xs text-slate-500">Job ID</span>
@@ -108,7 +115,7 @@ export function RunMetaPanel({ run }) {
                         ) : (
                             <div className="flex items-center justify-between text-xs">
                                 <span className="text-slate-500">Compute</span>
-                                <span className="font-mono text-slate-700 dark:text-slate-200">Default</span>
+                                <span className="font-mono text-slate-700 dark:text-slate-200">{run.compute || 'Default'}</span>
                             </div>
                         )}
                         {resources.memory ? (
@@ -166,7 +173,7 @@ export function RunMetaPanel({ run }) {
                         ) : (
                             <div className="flex flex-col gap-1">
                                 <span className="text-xs text-slate-500">Runtime</span>
-                                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Local Python Environment</span>
+                                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">{run.environment || (isRemote ? 'Managed environment' : 'Local Python Environment')}</span>
                             </div>
                         )}
                         {dockerInfo.base_image && dockerInfo.base_image !== dockerImage && (

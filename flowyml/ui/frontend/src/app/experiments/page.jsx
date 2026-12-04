@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { useToast } from '../../contexts/ToastContext';
-import { fetchApi } from '../../utils/api';
+import { fetchProjectData, scopedPath } from '../../utils/projectData';
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import { FlaskConical, ArrowRight, Sparkles, Calendar, Activity, FolderPlus, Layout } from 'lucide-react';
 import { Card } from '../../components/ui/Card';
@@ -14,11 +13,15 @@ import { NavigationTree } from '../../components/NavigationTree';
 import { ExperimentDetailsPanel } from '../../components/ExperimentDetailsPanel';
 
 export function Experiments() {
-    const toast = useToast();
+    const { selectedProject } = useProject();
+    return <ExperimentExplorer key={selectedProject ?? ''} selectedProject={selectedProject} />;
+}
+
+function ExperimentExplorer({ selectedProject }) {
     const [experiments, setExperiments] = useState([]);
     const [loading, setLoading] = useState(true);
     const [selectedExperiment, setSelectedExperiment] = useState(null);
-    const { selectedProject } = useProject();
+    const [error, setError] = useState(null);
     const navigate = useNavigate();
 
     // Selection & Comparison State
@@ -26,23 +29,12 @@ export function Experiments() {
     const [selectedIds, setSelectedIds] = useState([]);
 
     useEffect(() => {
-        const fetchExperiments = async () => {
-            setLoading(true);
-            try {
-                const url = selectedProject
-                    ? `/api/experiments/?project=${encodeURIComponent(selectedProject)}`
-                    : '/api/experiments/';
-                const res = await fetchApi(url);
-                const data = await res.json();
-                setExperiments(data.experiments || []);
-            } catch (err) {
-                console.error(err);
-                toast.error(`Could not load experiments: ${err.message}`);
-            } finally {
-                setLoading(false);
-            }
-        };
-        fetchExperiments();
+        const controller = new AbortController();
+        fetchProjectData(scopedPath('/api/experiments/', selectedProject), controller.signal)
+            .then(data => { if (!controller.signal.aborted) setExperiments(data.experiments || []); })
+            .catch(err => { if (!controller.signal.aborted) setError(err.message); })
+            .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+        return () => controller.abort();
     }, [selectedProject]);
 
     const handleExperimentSelect = (experiment) => {
@@ -71,7 +63,9 @@ export function Experiments() {
 
     const handleCompare = () => {
         if (selectedIds.length >= 2) {
-            navigate(`/experiments/compare?ids=${selectedIds.join(',')}`);
+            const params = new URLSearchParams(selectedIds.map(id => ['id', id]));
+            if (selectedProject) params.set('project', selectedProject);
+            navigate(`/experiments/compare?${params}`);
         }
     };
 
@@ -129,7 +123,10 @@ export function Experiments() {
                                 <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Explorer</h3>
                             </div>
                             <div className="flex-1 min-h-0">
+                                {error && <p role="alert" className="p-3 text-red-600">{error}</p>}
                                 <NavigationTree
+                                    items={experiments}
+                                    loading={loading}
                                     mode="experiments"
                                     projectId={selectedProject}
                                     onSelect={handleExperimentSelect}
@@ -144,7 +141,7 @@ export function Experiments() {
                         {/* Right Content - Details Panel or Empty State */}
                         <div className="flex-1 min-w-0 bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden shadow-sm">
                             {selectedExperiment ? (
-                                <ExperimentDetailsPanel
+                                <ExperimentDetailsPanel key={selectedExperiment.experiment_id}
                                     experiment={selectedExperiment}
                                     onClose={() => setSelectedExperiment(null)}
                                 />

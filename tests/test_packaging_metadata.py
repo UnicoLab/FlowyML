@@ -117,7 +117,8 @@ def test_all_extra_is_a_superset_of_the_cloud_and_framework_extras(extras):
     # to contribute and are skipped by the emptiness check itself.
     missing: dict[str, list[str]] = {}
     for extra_name, packages in extras.items():
-        if extra_name == "all" or not packages:
+        # Light is an explicit install profile. The full SDK already includes its runtime.
+        if extra_name in {"all", "light"} or not packages:
             continue
         gap = sorted({_normalize(p) for p in packages} - all_packages)
         if gap:

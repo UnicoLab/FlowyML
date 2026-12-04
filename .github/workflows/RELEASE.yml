@@ -33,6 +33,7 @@ jobs:
     outputs:
       new_release_version: ${{ steps.semantic-release.outputs.new_release_version }}
       release_created: ${{ steps.semantic-release.outputs.new_release_published }}
+      studio_tag: ${{ steps.semantic-release.outputs.new_release_tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -56,7 +57,7 @@ jobs:
           #   ::ERROR:: type object 'Actor' has no attribute 'name_email_regex'
           # Cap GitPython below that release rather than pinning
           # python-semantic-release, so this picks up the upstream fix.
-          pip install poetry python-semantic-release "gitpython<3.1.60"
+          pip install 'poetry>=2.1,<3' build python-semantic-release "gitpython<3.1.60"
 
       - name: Semantic Release
         id: semantic-release
@@ -66,13 +67,17 @@ jobs:
             semantic-release version --print
             echo "new_release_published=false" >> $GITHUB_OUTPUT
           else
+            before=$(mktemp)
+            git tag --list 'v[0-9]*' | LC_ALL=C sort > "$before"
             semantic-release version
-            if [ $? -eq 0 ]; then
-              VERSION=$(semantic-release version --print)
-              echo "new_release_published=true" >> $GITHUB_OUTPUT
-              echo "new_release_version=$VERSION" >> $GITHUB_OUTPUT
+            tag=$(LC_ALL=C comm -13 "$before" <(git tag --points-at HEAD --list 'v[0-9]*' | LC_ALL=C sort))
+            if [[ -n "$tag" ]]; then
+              [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]]
+              echo "new_release_published=true" >> "$GITHUB_OUTPUT"
+              echo "new_release_version=${tag#v}" >> "$GITHUB_OUTPUT"
+              echo "new_release_tag=$tag" >> "$GITHUB_OUTPUT"
             else
-              echo "new_release_published=false" >> $GITHUB_OUTPUT
+              echo "new_release_published=false" >> "$GITHUB_OUTPUT"
             fi
           fi
         env:
@@ -116,18 +121,25 @@ jobs:
           git commit -m "maint: sync version to ${VERSION} across all sources [skip ci]" || echo "No changes to commit"
           git push || echo "Failed to push version sync"
 
+  VSCODE_EXTENSION:
+    needs: SEMANTIC_RELEASE
+    if: needs.SEMANTIC_RELEASE.outputs.studio_tag != ''
+    uses: ./.github/workflows/VSCODE.yml
+    with:
+      release_tag: ${{ needs.SEMANTIC_RELEASE.outputs.studio_tag }}
+
   # ─────────────────────────────────────────────────────────────
   # 2. PYPI PUBLISH — Build frontend, package, and publish
   # ─────────────────────────────────────────────────────────────
   PYPI_PUBLISH:
     needs: [SEMANTIC_RELEASE]
-    if: ${{ always() && (needs.SEMANTIC_RELEASE.outputs.release_created == 'true' || inputs.SKIP_RELEASE) }}
+    if: ${{ always() && !inputs.DRY_RUN && (needs.SEMANTIC_RELEASE.outputs.release_created == 'true' || inputs.SKIP_RELEASE) }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ needs.SEMANTIC_RELEASE.outputs.studio_tag || github.sha }}
           fetch-depth: 1
 
       - name: Free Disk Space
@@ -164,21 +176,6 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install poetry
-          poetry config virtualenvs.create false
-
-      - name: Install project dependencies
-        run: |
-          poetry install --all-extras --no-interaction
-
-      - name: Set version for publishing
-        run: |
-          echo "Setting package version to ${{ steps.get_version.outputs.VERSION }}"
-          poetry version ${{ steps.get_version.outputs.VERSION }}
-
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
@@ -190,34 +187,20 @@ jobs:
           npm install
           npm run build
 
-      - name: Build and publish to PyPI
-        id: publish_pypi
-        run: |
-          poetry config pypi-token.pypi ${{ secrets.PYPI_TOKEN }}
-          poetry build
-          poetry publish
-        env:
-          POETRY_PYPI_TOKEN_PYPI: ${{ secrets.PYPI_TOKEN }}
-        continue-on-error: true
-
-      - name: Retry PyPI publish on failure
-        if: steps.publish_pypi.outcome == 'failure'
-        run: |
-          echo "First attempt failed, retrying..."
-          sleep 10
-          rm -rf dist
-          poetry config pypi-token.pypi ${{ secrets.PYPI_TOKEN }}
-          poetry build
-          poetry publish
-        env:
-          POETRY_PYPI_TOKEN_PYPI: ${{ secrets.PYPI_TOKEN }}
+      - name: Publish Python packages
+        uses: ./.github/actions/publish-python
+        with:
+          version: ${{ steps.get_version.outputs.VERSION }}
+          basic-token: ${{ secrets.PYPI_TOKEN }}
+          runtime-token: ${{ secrets.FLOWYML_RUNTIME_PYPI_TOKEN }}
+          light-token: ${{ secrets.FLOWYML_LIGHT_PYPI_TOKEN }}
 
   # ────────────────────────────────────────────────────────────────────
   # 3. DEPLOY DOCS — Build with MkDocs + deploy versioned docs via Mike
   # ────────────────────────────────────────────────────────────────────
   DEPLOY_DOCS:
     needs: [SEMANTIC_RELEASE, PYPI_PUBLISH]
-    if: ${{ always() && ((needs.SEMANTIC_RELEASE.outputs.release_created == 'true' && needs.PYPI_PUBLISH.result != 'failure') || inputs.SKIP_RELEASE) }}
+    if: ${{ always() && !inputs.DRY_RUN && needs.PYPI_PUBLISH.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

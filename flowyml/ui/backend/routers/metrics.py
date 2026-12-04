@@ -4,9 +4,12 @@ from fastapi import APIRouter, HTTPException, Depends, Security, Query
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 from typing import Any
+from uuid import uuid4
 
 from flowyml.ui.backend.auth import verify_api_token, security
 from flowyml.ui.backend.dependencies import get_store
+from flowyml.ui.backend.project_scope import worker_run, write_selector
+from flowyml.storage.run_stores import available_run_stores
 from flowyml.storage.metadata import SQLiteMetadataStore
 from flowyml.core.project import ProjectManager
 from flowyml.utils.config import get_config
@@ -55,17 +58,42 @@ class MetricLog(BaseModel):
     name: str
     value: float
     step: int = 0
+    project: str | None = None
+    start_time: str | None = None
+    run_file_id: str | None = None
 
 
 @router.post("/")
-async def log_metric(metric: MetricLog):
-    """Log a single metric."""
-    try:
-        store = get_global_store()
-        store.save_metric(metric.run_id, metric.name, metric.value, metric.step)
-        return {"status": "success"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+def log_metric(
+    metric: MetricLog,
+    project: str | None = None,
+    start_time: str | None = None,
+    run_file_id: str | None = None,
+):
+    """Log a worker observation in its producing run's store."""
+    project = write_selector("project", project, metric.project)
+    start_time = write_selector("start_time", start_time, metric.start_time)
+    run_file_id = write_selector("run_file_id", run_file_id, metric.run_file_id)
+    primary = get_global_store()
+    stores = list(available_run_stores(primary))
+    run, store = worker_run(stores, metric.run_id, project, start_time, run_file_id)
+    if run is None:
+        if project is not None:
+            raise HTTPException(404, detail="Run not found")
+        # Older clients can publish a metric before registering the run.
+        primary.save_metric(metric.run_id, metric.name, metric.value, metric.step)
+    else:
+        store_project = next(p for p, s in stores if s is store)
+        if not store.save_worker_output(
+            metric.run_id,
+            project=run["project"],
+            store_project=store_project,
+            start_time=run["start_time"],
+            run_file_id=run_file_id,
+            metric={"name": metric.name, "value": metric.value, "step": metric.step},
+        ):
+            raise HTTPException(409, detail="The producing run changed before the metric was saved.")
+    return {"status": "success"}
 
 
 @router.post("/log")
@@ -103,22 +131,20 @@ async def log_model_metrics(
         project = project_manager.create_project(payload.project)
 
     shared_store = get_global_store()
-    shared_store.log_model_metrics(
-        project=payload.project,
-        model_name=payload.model_name,
-        metrics=numeric_metrics,
-        run_id=payload.run_id,
-        environment=payload.environment,
-        tags=payload.tags,
-    )
-
-    project.log_model_metrics(
-        model_name=payload.model_name,
-        metrics=numeric_metrics,
-        run_id=payload.run_id,
-        environment=payload.environment,
-        tags=payload.tags,
-    )
+    stores = [shared_store]
+    if project.metadata_store.engine.url != shared_store.engine.url:
+        stores.append(project.metadata_store)
+    observation_id = uuid4().hex
+    for store in stores:
+        store.log_model_metrics(
+            project=payload.project,
+            model_name=payload.model_name,
+            metrics=numeric_metrics,
+            run_id=payload.run_id,
+            environment=payload.environment,
+            tags=payload.tags,
+            observation_id=observation_id,
+        )
 
     return {
         "project": payload.project,

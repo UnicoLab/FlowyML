@@ -9,6 +9,7 @@ import ReactFlow, {
 import 'reactflow/dist/style.css';
 import { fetchApi } from '../../../../utils/api';
 import { useParams, useNavigate } from 'react-router-dom';
+import { runPath } from '../../../../utils/runPath';
 
 const nodeDefaults = {
     sourcePosition: Position.Right,
@@ -46,9 +47,9 @@ export function ProjectRelations() {
                 if (!projectId) return;
 
                 const [pipelinesRes, runsRes, artifactsRes] = await Promise.all([
-                    fetchApi(`/api/pipelines/?project=${projectId}`),
-                    fetchApi(`/api/runs/?project=${projectId}`),
-                    fetchApi(`/api/assets/?project=${projectId}`)
+                    fetchApi(`/api/pipelines/?project=${encodeURIComponent(projectId)}`),
+                    fetchApi(`/api/runs/?project=${encodeURIComponent(projectId)}`),
+                    fetchApi(`/api/assets/?project=${encodeURIComponent(projectId)}`)
                 ]);
 
                 const pipelinesData = await pipelinesRes.json();
@@ -162,7 +163,7 @@ export function ProjectRelations() {
             // Let's assume we can navigate to a pipeline page.
             console.log("Clicked pipeline:", node.data.original);
         } else if (node.id.startsWith('run-') && node.data.original) {
-            navigate(`/runs/${node.data.original.run_id}`);
+            navigate(runPath(node.data.original.run_id, node.data.original.project));
         }
     };
 

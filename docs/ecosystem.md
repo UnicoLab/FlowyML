@@ -456,7 +456,7 @@ fml-notebook dev
 Already have code? Orchestrate it.
 
 ```bash
-pip install flowyml
+pip install "flowyml[basic]"
 flowyml init
 ```
 

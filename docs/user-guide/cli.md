@@ -22,7 +22,7 @@ Go from zero to a running pipeline in 5 minutes using the FlowyML command line.
 ## Step 1 — Install FlowyML
 
 ```bash
-pip install flowyml
+pip install "flowyml[basic]"
 ```
 
 Verify it worked:

@@ -10,8 +10,14 @@ import platform
 import time
 
 from loguru import logger
+from collections import defaultdict
+from threading import Lock
+
+import anyio
 
 router = APIRouter()
+# Imported module-level Pipeline instances carry mutable stack and context state.
+_pipeline_locks = defaultdict(Lock)
 
 #: Process start time, captured at import, used to report server uptime.
 _SERVER_START_TIME = time.time()
@@ -49,6 +55,7 @@ class PipelineExecutionRequest(BaseModel):
     pipeline_name: str  # e.g., "training_pipeline"
     parameters: dict[str, Any] = {}
     project: str | None = None
+    stack: str | None = None
     dry_run: bool = False  # If True, validate but don't execute
     retry_count: int = 0  # Number of retries on failure (0-5)
 
@@ -81,68 +88,86 @@ async def execute_pipeline(
     }
     ```
     """
+    if token_data.get("project") and token_data["project"] != request.project:
+        raise HTTPException(403, detail=f"Token is scoped to project '{token_data['project']}'")
+
+    from flowyml.stacks.enterprise.exceptions import StackError
+
     try:
-        # Check project scope if token is project-specific
-        if token_data.get("project") and token_data["project"] != request.project:
-            raise HTTPException(
-                status_code=403,
-                detail=f"Token is scoped to project '{token_data['project']}'",
-            )
-
-        if request.dry_run:
-            return {
-                "status": "validated",
-                "pipeline": request.pipeline_name,
-                "module": request.pipeline_module,
-                "parameters": request.parameters,
-                "message": "Pipeline configuration is valid (dry run)",
-            }
-
-        # Import the pipeline module
-        try:
-            module = importlib.import_module(request.pipeline_module)
-        except ImportError as e:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Pipeline module not found: {request.pipeline_module}. Error: {str(e)}",
-            )
-
-        # Get the pipeline object
-        if not hasattr(module, request.pipeline_name):
-            raise HTTPException(
-                status_code=404,
-                detail=f"Pipeline '{request.pipeline_name}' not found in module '{request.pipeline_module}'",
-            )
-
-        pipeline = getattr(module, request.pipeline_name)
-
-        # Execute the pipeline with retry policy if specified
-        run_kwargs = request.parameters.copy()
-
-        if request.retry_count > 0:
-            from flowyml.core.retry_policy import OrchestratorRetryPolicy
-
-            run_kwargs["retry_policy"] = OrchestratorRetryPolicy(
-                max_attempts=min(request.retry_count, 5),  # Cap at 5
-            )
-
-        result = pipeline.run(**run_kwargs)
-
-        return {
-            "status": "completed",
-            "run_id": result.run_id if hasattr(result, "run_id") else None,
-            "pipeline": request.pipeline_name,
-            "retry_count": request.retry_count,
-            "message": "Pipeline executed successfully",
-        }
-
+        return await anyio.to_thread.run_sync(_execute_request, request)
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Pipeline execution failed: {str(e)}",
+    except (ValueError, TypeError, SyntaxError, ImportError, StackError) as exc:
+        if request.dry_run:
+            raise HTTPException(422, detail=f"Pipeline validation failed: {exc}") from exc
+        raise HTTPException(500, detail=f"Pipeline execution failed: {exc}") from exc
+    except Exception as exc:
+        raise HTTPException(500, detail=f"Pipeline execution failed: {exc}") from exc
+
+
+def _execute_request(request: PipelineExecutionRequest) -> dict:
+    """Resolve the same entrypoint and run options for preview and submission off the event loop."""
+    from flowyml.core.entrypoint import (
+        InvalidPipelineEntrypointError,
+        PipelineEntrypointNotFoundError,
+        load_pipeline_entrypoint,
+        run_pipeline_entrypoint,
+    )
+
+    def load_module():
+        try:
+            return importlib.import_module(request.pipeline_module)
+        except ModuleNotFoundError as exc:
+            if exc.name == request.pipeline_module or request.pipeline_module.startswith(f"{exc.name}."):
+                raise HTTPException(404, detail=f"Pipeline module not found: {request.pipeline_module}") from exc
+            raise HTTPException(
+                422,
+                detail=f"Could not load pipeline module '{request.pipeline_module}': {exc}",
+            ) from exc
+
+    run_kwargs = request.parameters.copy()
+    if request.stack is not None:
+        run_kwargs["stack"] = request.stack
+    if request.retry_count > 0:
+        from flowyml.core.retry_policy import OrchestratorRetryPolicy
+
+        run_kwargs["retry_policy"] = OrchestratorRetryPolicy(
+            max_attempts=min(request.retry_count, 5),  # Cap at 5
         )
+
+    entrypoint = f"{request.pipeline_module}:{request.pipeline_name}"
+
+    run_kwargs.setdefault("auto_start_ui", False)
+    try:
+        with (
+            load_pipeline_entrypoint(load_module, request.pipeline_name, dry_run=request.dry_run) as (_, exported),
+            _pipeline_locks[entrypoint],
+        ):
+            result = run_pipeline_entrypoint(exported, entrypoint, run_kwargs, dry_run=request.dry_run)
+    except PipelineEntrypointNotFoundError as exc:
+        raise HTTPException(404, detail=str(exc)) from exc
+    except InvalidPipelineEntrypointError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+
+    if request.dry_run:
+        return {
+            "status": "validated",
+            "pipeline": request.pipeline_name,
+            "module": request.pipeline_module,
+            "parameters": request.parameters,
+            "plan": result.plan,
+            "message": "Pipeline configuration is valid (dry run)",
+        }
+
+    status = getattr(result, "state", "completed")
+    return {
+        "status": status,
+        "remote_job_id": getattr(result, "remote_job_id", None),
+        "run_id": result.run_id if hasattr(result, "run_id") else None,
+        "pipeline": request.pipeline_name,
+        "retry_count": request.retry_count,
+        "message": f"Pipeline {status}",
+    }
 
 
 @router.post("/tokens")

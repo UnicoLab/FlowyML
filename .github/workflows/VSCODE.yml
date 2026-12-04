@@ -1,0 +1,96 @@
+name: FlowyML Studio for VS Code
+
+on:
+  release:
+    types: [published]
+  pull_request:
+    paths:
+      - 'extensions/vscode/**'
+      - 'flowyml/cli/vscode.py'
+      - 'tests/test_vscode_installer.py'
+      - '.github/workflows/VSCODE.yml'
+  workflow_call:
+    inputs:
+      release_tag:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing SDK release tag to attach the VSIX to (leave empty for a test build)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flowyml-studio-${{ inputs.release_tag || github.event.release.tag_name || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: extensions/vscode
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.event.release.tag_name || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: extensions/vscode/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install SDK and notebook runtime for integration tests
+        working-directory: .
+        run: python -m pip install ./runtime . 'flowyml-notebook[sql]' pytest
+      - name: Test the SDK installer
+        working-directory: .
+        run: python -m pytest -q -o addopts= tests/test_vscode_installer.py
+      - run: npm ci
+      - name: Match the VSIX version to the release tag
+        if: inputs.release_tag != '' || github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]]
+          npm version "${RELEASE_TAG#v}" --allow-same-version --no-git-tag-version --ignore-scripts
+      - run: npm test
+      - run: npm run package
+      - name: Verify the VSIX contents and matching SDK version
+        run: python test/verify_package.py
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
+      - name: Test the packaged extension in VS Code
+        run: xvfb-run -a npm run test:host
+        env:
+          FLOWYML_TEST_PYTHON: python
+          FLOWYML_TEST_DEBUG: ${{ (inputs.release_tag || github.event.release.tag_name) && '1' || '0' }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flowyml-studio
+          path: extensions/vscode/dist/flowyml-studio.vsix
+          if-no-files-found: error
+
+  attach:
+    needs: package
+    if: github.event_name == 'release' || (github.event_name != 'pull_request' && inputs.release_tag != '')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: flowyml-studio
+      - name: Attach the tested VSIX to the existing SDK release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" flowyml-studio.vsix --clobber

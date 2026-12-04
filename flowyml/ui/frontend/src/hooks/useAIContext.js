@@ -1,7 +1,7 @@
-import { useEffect, useCallback, useState } from 'react';
-import { useLocation } from 'react-router-dom';
+import { useEffect, useCallback, useRef, useState } from 'react';
 import { useAIAssistant } from '../contexts/AIAssistantContext';
 import { fetchApi } from '../utils/api';
+import { withProject } from '../utils/runPath';
 
 /**
  * Hook to share page-specific context with the AI assistant.
@@ -17,26 +17,34 @@ import { fetchApi } from '../utils/api';
  * @param {boolean} options.includeCode - Whether to include step code (default: true)
  * @param {boolean} options.includeMetrics - Whether to include metrics (default: true)
  */
-export function useAIContext({ pageType, resourceId, includeLogs = true, includeCode = true, includeMetrics = true } = {}) {
-    const location = useLocation();
-    const { updateContext, contextEnabled } = useAIAssistant();
+export function useAIContext({ pageType, resourceId, project, includeLogs = true, includeCode = true, includeMetrics = true } = {}) {
+    const { updateContext, contextEnabled, isOpen, isWebGPUSupported } = useAIAssistant();
     const [isLoading, setIsLoading] = useState(false);
     const [error, setError] = useState(null);
+    const pending = useRef(null);
 
     const fetchContext = useCallback(async () => {
-        if (!pageType || !resourceId || !contextEnabled) {
+        if (!pageType || !resourceId || !contextEnabled || !isOpen || !isWebGPUSupported) {
             return;
         }
 
+        pending.current?.abort();
+        const request = new AbortController();
+        pending.current = request;
         setIsLoading(true);
         setError(null);
 
         try {
             // Fetch comprehensive context from backend
-            const response = await fetchApi(`/api/ai/context/${pageType}/${resourceId}?include_logs=${includeLogs}&include_code=${includeCode}&include_metrics=${includeMetrics}`);
+            const path = withProject(`/api/ai/context/${encodeURIComponent(pageType)}/${encodeURIComponent(resourceId)}`, project, {
+                include_logs: includeLogs, include_code: includeCode, include_metrics: includeMetrics
+            });
+            const response = await fetchApi(path, { signal: request.signal });
+            if (request.signal.aborted) return;
 
             if (response.ok) {
                 const contextData = await response.json();
+                if (request.signal.aborted) return;
 
                 // Update context with backend data
                 updateContext({
@@ -57,6 +65,7 @@ export function useAIContext({ pageType, resourceId, includeLogs = true, include
                 });
             }
         } catch (err) {
+            if (request.signal.aborted) return;
             console.error('Failed to fetch AI context:', err);
             setError(err.message);
 
@@ -67,23 +76,23 @@ export function useAIContext({ pageType, resourceId, includeLogs = true, include
                 timestamp: new Date().toISOString()
             });
         } finally {
-            setIsLoading(false);
+            if (!request.signal.aborted) setIsLoading(false);
         }
-    }, [pageType, resourceId, contextEnabled, includeLogs, includeCode, includeMetrics, updateContext]);
+    }, [pageType, resourceId, project, contextEnabled, isOpen, isWebGPUSupported, includeLogs, includeCode, includeMetrics, updateContext]);
 
-    // Fetch context when enabled or resource changes
     useEffect(() => {
-        if (contextEnabled && pageType && resourceId) {
+        setIsLoading(false);
+        setError(null);
+        if (isOpen && pageType && resourceId) {
+            // The context toggle remains available before detailed context has loaded.
+            updateContext({ pageType, resourceId, project });
             fetchContext();
         }
-    }, [contextEnabled, pageType, resourceId, fetchContext]);
-
-    // Cleanup when navigating away
-    useEffect(() => {
         return () => {
+            pending.current?.abort();
             updateContext(null);
         };
-    }, [location.pathname, updateContext]);
+    }, [isOpen, pageType, resourceId, project, fetchContext, updateContext]);
 
     return { isLoading, error, refetch: fetchContext };
 }

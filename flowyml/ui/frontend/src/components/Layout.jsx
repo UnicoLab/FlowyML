@@ -4,7 +4,7 @@ import { LayoutDashboard, PlayCircle, FolderKanban, FlaskConical, Database, Sett
 import { useTheme } from '../contexts/ThemeContext';
 import { ProjectSelector } from './ui/ProjectSelector';
 import { AIAssistantButton } from './ai/AIAssistantButton';
-import { AIAssistantPanel } from './ai/AIAssistantPanel';
+import { DeferredAssistantPanel } from './ai/DeferredAssistantPanel';
 
 function NavLink({ to, icon, label }) {
     const location = useLocation();
@@ -108,7 +108,7 @@ export function Layout({ children }) {
 
             {/* AI Assistant */}
             <AIAssistantButton />
-            <AIAssistantPanel />
+            <DeferredAssistantPanel />
         </div>
     );
 }

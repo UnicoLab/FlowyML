@@ -396,19 +396,22 @@ def run(
         recho("No Pipeline instance found in file", err=True)
         sys.exit(1)
 
-    # Override stack
-    pipeline.stack = stack_instance
+    source = Path(pipeline_file).resolve()
+    if source.is_relative_to(Path.cwd()):
+        module_name = ".".join(source.relative_to(Path.cwd()).with_suffix("").parts)
+        pipeline._source_module = f"{module_name}:{attr_name}"
 
     recho("🏃 Running pipeline...\n")
 
     # Run pipeline
     result = pipeline.run(
+        stack=stack_instance,
         context=context_dict,
         resources=resource_config,
         docker_config=docker_config,
     )
 
-    recho("\n✅ Pipeline completed successfully!")
+    recho(f"Run {result.run_id}  {result.state}")
     recho(f"Results: {result}")
 
 

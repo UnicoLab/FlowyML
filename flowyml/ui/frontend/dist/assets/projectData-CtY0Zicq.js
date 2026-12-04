@@ -1,0 +1,1 @@
+import{f as o}from"./index-in3yHbLO.js";function c(e,s,r={}){const t=new URLSearchParams(r);s&&t.set("project",s);const a=t.toString();return a?`${e}?${a}`:e}async function i(e,s){const r=await o(e,{signal:s}),t=await r.json();if(!r.ok||t.error){const a=t.error||typeof t.detail=="string"&&t.detail;throw new Error(a||`Request failed (${r.status})`)}return t}export{i as f,c as s};

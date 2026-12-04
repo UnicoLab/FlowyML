@@ -163,6 +163,10 @@ class SubPipelineStep(Step):
             inputs=child_inputs,
             auto_start_ui=False,
         )
+        if getattr(result, "state", None) == "stopped":
+            from flowyml.core.executor import StopExecution
+
+            raise StopExecution
 
         # Collect ALL child outputs from result.outputs + step_results
         all_child_outputs = dict(result.outputs) if hasattr(result, "outputs") else {}

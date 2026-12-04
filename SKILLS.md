@@ -9,7 +9,7 @@
 
 ## Purpose
 
-This document is the authoritative reference for **any AI coding agent** (Claude, Gemini, Antigravity, Copilot, Cursor, or others) working with FlowyML.
+For current pipeline authoring, give the agent the complete [portable FlowyML skill](.agents/skills/flowyml/SKILL.md) with its references and runnable examples. This longer reference describes FlowyML 1.10.0.
 After reading this file, an agent should be able to:
 
 1. Understand what FlowyML is and what problems it solves
@@ -86,7 +86,7 @@ FlowyML is an **enterprise-grade ML pipeline orchestration framework** that brid
 
 ```bash
 # Core only
-pip install flowyml
+pip install "flowyml[basic]"
 
 # With all extras (recommended for full capabilities)
 pip install "flowyml[all]"

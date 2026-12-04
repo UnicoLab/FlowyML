@@ -1,24 +1,69 @@
 import { useState, useEffect } from 'react';
 
-// Cache for config
+const CONFIG_TIMEOUT_MS = 5_000;
 let configCache = null;
+let configRequest;
 
-export const getConfig = async () => {
-  if (configCache) return configCache;
+async function loadConfig() {
+  const controller = new AbortController();
+  const deadline = setTimeout(() => {
+    controller.abort(new DOMException('Dashboard configuration request timed out.', 'TimeoutError'));
+  }, CONFIG_TIMEOUT_MS);
   try {
-    const res = await fetch('/api/config');
-    configCache = await res.json();
-    return configCache;
-  } catch (err) {
-    console.error('Failed to fetch config:', err);
-    return { execution_mode: 'local' };
+    const response = await fetch('/api/config', { signal: controller.signal, cache: 'no-store' });
+    if (!response.ok) throw new Error(`Dashboard configuration request failed (HTTP ${response.status}).`);
+    const config = await response.json();
+    if (config?.execution_mode !== 'local' && config?.execution_mode !== 'remote') {
+      throw new Error('Dashboard configuration is missing a valid execution mode.');
+    }
+    if (config.execution_mode === 'remote') {
+      const configured = config.remote_server_url ?? '';
+      if (configured === '') return { ...config, remote_server_url: '' };
+      const base = typeof configured === 'string' ? configured.trim() : '';
+      if (!/^(?:https?:\/\/|\/)[^?#]*$/i.test(base)) throw new Error('Dashboard configuration has an invalid remote server URL.');
+      const target = new URL(base, window.location.origin);
+      if (!['http:', 'https:'].includes(target.protocol)) {
+        throw new Error('Dashboard configuration has an invalid remote server URL.');
+      }
+      return { ...config, remote_server_url: base };
+    }
+    return config;
+  } finally {
+    clearTimeout(deadline);
   }
+}
+
+async function discoverConfig() {
+  try {
+    return await loadConfig();
+  } catch {
+    // Retry only discovery. The caller's API operation is dispatched once its route is known.
+    await new Promise(resolve => setTimeout(resolve, 500));
+    return loadConfig();
+  }
+}
+
+export const getConfig = async signal => {
+  if (signal?.aborted) throw signal.reason;
+  if (configCache) return configCache;
+  if (!configRequest) {
+    configRequest = discoverConfig()
+      .then(config => { configCache = config; return config; })
+      .finally(() => { configRequest = null; });
+  }
+  if (!signal) return configRequest;
+  // A cancelled page can leave immediately while other consumers share discovery.
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    configRequest.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
 };
 
-export const getBaseUrl = async () => {
-  const config = await getConfig();
-  if (config.execution_mode === 'remote' && config.remote_server_url) {
-    return config.remote_server_url;
+export const getBaseUrl = async signal => {
+  const config = await getConfig(signal);
+  if (config.execution_mode === 'remote') {
+    return config.remote_server_url.replace(/\/+$/, '');
   }
   return '';
 };
@@ -49,12 +94,13 @@ export const getWebSocketUrl = async (endpoint) => {
 };
 
 export const fetchApi = async (endpoint, options = {}) => {
-  const baseUrl = await getBaseUrl();
+  const baseUrl = await getBaseUrl(options.signal);
+  if (options.signal?.aborted) throw options.signal.reason;
   // Ensure endpoint starts with /
   const path = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
   const url = `${baseUrl}${path}`;
 
-  return fetch(url, options);
+  return fetch(url, { credentials: 'include', ...options });
 };
 
 /**
@@ -106,10 +152,24 @@ export const useConfig = () => {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    getConfig().then(cfg => {
-      setConfig(cfg);
-      setLoading(false);
-    });
+    const controller = new AbortController();
+    let timer;
+    async function read() {
+      try {
+        const cfg = await getConfig(controller.signal);
+        if (!controller.signal.aborted) {
+          setConfig(cfg);
+          setLoading(false);
+        }
+      } catch {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+          timer = setTimeout(read, CONFIG_TIMEOUT_MS);
+        }
+      }
+    }
+    read();
+    return () => { controller.abort(); clearTimeout(timer); };
   }, []);
 
   return { config, loading };

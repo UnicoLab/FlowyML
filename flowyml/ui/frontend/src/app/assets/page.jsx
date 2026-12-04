@@ -1,10 +1,11 @@
+import { formatDate } from '../../utils/date';
 'use client';
 
 import React, { useEffect, useState, useMemo, useCallback } from 'react';
-import { formatDate } from '../../utils/date';
-import { fetchApi } from '../../utils/api';
+import { fetchProjectData, scopedPath } from '../../utils/projectData';
 import { downloadArtifactById } from '../../utils/downloads';
 import { Link } from 'react-router-dom';
+import { producerProject, runPath } from '../../utils/runPath';
 import {
     Database, Box, BarChart2, FileText, Search, Filter, Calendar, Package,
     Download, Eye, X, ArrowRight, Network, Activity, HardDrive, List,
@@ -70,9 +71,13 @@ const TYPE_CONFIG = {
 const getTypeConfig = (type) => TYPE_CONFIG[type] || TYPE_CONFIG.default;
 
 export function Assets() {
+    const { selectedProject } = useProject();
+    return <AssetExplorer key={selectedProject ?? ''} selectedProject={selectedProject} />;
+}
+
+function AssetExplorer({ selectedProject }) {
     const [assets, setAssets] = useState([]);
     const [runs, setRuns] = useState([]);
-    const [pipelines, setPipelines] = useState([]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
     const [searchQuery, setSearchQuery] = useState('');
@@ -87,32 +92,21 @@ export function Assets() {
     const [expandedRuns, setExpandedRuns] = useState({});
     const [showExplorer, setShowExplorer] = useState(true);
     const [hideListWhenDetails, setHideListWhenDetails] = useState(false);
-    const { selectedProject } = useProject();
-
     // Fetch all data
     useEffect(() => {
+        const controller = new AbortController();
         const fetchData = async () => {
             setLoading(true);
             setError(null);
             try {
-                const baseUrl = selectedProject ? `&project=${encodeURIComponent(selectedProject)}` : '';
-                const [assetsRes, runsRes, pipelinesRes, statsRes] = await Promise.all([
-                    fetchApi(`/api/assets/?limit=500${baseUrl.replace('&', '?')}`),
-                    fetchApi(`/api/runs/?limit=200${baseUrl}`),
-                    fetchApi(`/api/pipelines/?limit=100${baseUrl}`),
-                    fetchApi(`/api/assets/stats${baseUrl.replace('&', '?')}`)
+                const [assetsData, runsData, statsData] = await Promise.all([
+                    fetchProjectData(scopedPath('/api/assets/', selectedProject, { limit: 500 }), controller.signal),
+                    fetchProjectData(scopedPath('/api/runs/', selectedProject, { limit: 200 }), controller.signal),
+                    fetchProjectData(scopedPath('/api/assets/stats', selectedProject), controller.signal)
                 ]);
-
-                const [assetsData, runsData, pipelinesData, statsData] = await Promise.all([
-                    assetsRes.json(),
-                    runsRes.json(),
-                    pipelinesRes.json(),
-                    statsRes.ok ? statsRes.json() : null
-                ]);
-
+                if (controller.signal.aborted) return;
                 setAssets(assetsData.assets || []);
                 setRuns(runsData.runs || []);
-                setPipelines(pipelinesData.pipelines || []);
                 setStats(statsData);
 
                 // Auto-expand first project
@@ -121,13 +115,13 @@ export function Assets() {
                     setExpandedProjects({ [projects[0]]: true });
                 }
             } catch (err) {
-                console.error(err);
-                setError(err.message);
+                if (!controller.signal.aborted) setError(err.message);
             } finally {
-                setLoading(false);
+                if (!controller.signal.aborted) setLoading(false);
             }
         };
         fetchData();
+        return () => controller.abort();
     }, [selectedProject]);
 
     // Get unique types with counts
@@ -469,7 +463,7 @@ export function Assets() {
                                     className="overflow-hidden"
                                 >
                                     <div className="h-full overflow-hidden">
-                                        <AssetDetailsPanelExpanded
+                                        <AssetDetailsPanelExpanded key={JSON.stringify([selectedAsset.project, selectedAsset.artifact_id])}
                                             asset={selectedAsset}
                                             onClose={() => setSelectedAsset(null)}
                                             isExpanded={detailsPanelExpanded}
@@ -663,7 +657,7 @@ function AssetTable({ assets, onSelect, sortConfig, onSort, selectedAsset }) {
         <div className="h-full flex flex-col bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden shadow-sm">
           <div className="overflow-x-auto flex-1 flex flex-col">
             {/* Table Header */}
-            <div className="bg-slate-50 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-700 px-4 py-3 grid grid-cols-[80px,1fr,120px,200px,140px,140px,100px,50px] gap-4 text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider min-w-[900px]">
+            <div className="bg-slate-50 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-700 px-4 py-3 grid grid-cols-[80px_minmax(140px,1fr)_90px_120px_100px_106px_100px_40px] gap-4 text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider min-w-[940px]">
                 <div>Type</div>
                 <SortableHeader label="Name" sortKey="name" sortConfig={sortConfig} onSort={onSort} />
                 <div>Step</div>
@@ -678,11 +672,11 @@ function AssetTable({ assets, onSelect, sortConfig, onSort, selectedAsset }) {
             <div className="flex-1 overflow-y-auto">
                 {assets.map((asset, index) => (
                     <AssetRow
-                        key={asset.artifact_id || index}
+                        key={asset.artifact_id ? JSON.stringify([asset.project, asset.artifact_id]) : index}
                         asset={asset}
                         onSelect={onSelect}
                         isEven={index % 2 === 0}
-                        isSelected={selectedAsset?.artifact_id === asset.artifact_id}
+                        isSelected={selectedAsset?.artifact_id === asset.artifact_id && selectedAsset?.project === asset.project}
                     />
                 ))}
             </div>
@@ -738,7 +732,7 @@ function AssetRow({ asset, onSelect, isEven, isSelected }) {
             initial={{ opacity: 0, y: 5 }}
             animate={{ opacity: 1, y: 0 }}
             onClick={() => onSelect(asset)}
-            className={`px-4 py-3 grid grid-cols-[80px,1fr,120px,200px,140px,140px,100px,50px] gap-4 items-center cursor-pointer transition-colors border-b border-slate-100 dark:border-slate-700/50 group min-w-[900px] ${
+            className={`px-4 py-3 grid grid-cols-[80px_minmax(140px,1fr)_90px_120px_100px_106px_100px_40px] gap-4 items-center cursor-pointer transition-colors border-b border-slate-100 dark:border-slate-700/50 group min-w-[940px] ${
                 isSelected
                     ? 'bg-blue-100 dark:bg-blue-900/40 border-l-4 border-l-blue-500'
                     : `hover:bg-blue-50 dark:hover:bg-blue-900/20 ${isEven ? '' : 'bg-slate-50/50 dark:bg-slate-800/30'}`
@@ -775,7 +769,7 @@ function AssetRow({ asset, onSelect, isEven, isSelected }) {
             {/* Run */}
             {asset.run_id ? (
                 <Link
-                    to={`/runs/${asset.run_id}`}
+                    to={runPath(asset.run_id, producerProject(asset))}
                     onClick={(e) => e.stopPropagation()}
                     className="text-xs font-mono text-blue-600 hover:underline truncate"
                 >
@@ -800,7 +794,7 @@ function AssetRow({ asset, onSelect, isEven, isSelected }) {
                     <Eye size={14} className="text-slate-500" />
                 </button>
                 <button
-                    onClick={(e) => { e.stopPropagation(); downloadArtifactById(asset.artifact_id); }}
+                    onClick={(e) => { e.stopPropagation(); downloadArtifactById(asset.artifact_id, asset.project); }}
                     className="p-1 hover:bg-slate-200 dark:hover:bg-slate-600 rounded"
                     title="Download"
                 >
@@ -818,10 +812,10 @@ function AssetGrid({ assets, onSelect, selectedAsset }) {
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4 p-1">
                 {assets.map((asset, index) => (
                     <AssetCard
-                        key={asset.artifact_id || index}
+                        key={asset.artifact_id ? JSON.stringify([asset.project, asset.artifact_id]) : index}
                         asset={asset}
                         onSelect={onSelect}
-                        isSelected={selectedAsset?.artifact_id === asset.artifact_id}
+                        isSelected={selectedAsset?.artifact_id === asset.artifact_id && selectedAsset?.project === asset.project}
                     />
                 ))}
             </div>

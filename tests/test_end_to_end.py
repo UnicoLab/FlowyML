@@ -72,8 +72,9 @@ class TestEndToEnd:
         # We need to check step results
         assert result2.step_results["ingest_step"].cached
 
-    def test_scheduler_integration(self):
+    def test_scheduler_integration(self, tmp_path, monkeypatch):
         """Test pipeline scheduling integration."""
+        monkeypatch.setenv("FLOWYML_SCHEDULER_DB_PATH", str(tmp_path / "scheduler.db"))
         pipeline = Pipeline("scheduled_test")
         pipeline.add_step(ingest_step)
 
@@ -88,7 +89,7 @@ class TestEndToEnd:
         assert schedule.enabled
 
         # Clean up scheduler
-        PipelineScheduler().clear()
+        pipeline._schedule_service.stop()
 
     def test_pre_execution_cache_check(self):
         """Test pre-execution cache checking."""

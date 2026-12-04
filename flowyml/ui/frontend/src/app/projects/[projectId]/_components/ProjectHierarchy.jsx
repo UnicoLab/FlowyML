@@ -19,6 +19,7 @@ import {
     Download
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
+import { runPath } from '../../../../utils/runPath';
 import { formatDate } from '../../../../utils/date';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
 import { downloadArtifactById } from '../../../../utils/downloads';
@@ -104,9 +105,9 @@ export function ProjectHierarchy({ projectId }) {
             try {
                 // Fetch with higher limits to ensure we get the full tree
                 const [pipelinesRes, runsRes, artifactsRes] = await Promise.all([
-                    fetchApi(`/api/pipelines/?project=${projectId}`),
-                    fetchApi(`/api/runs/?project=${projectId}&limit=100`),
-                    fetchApi(`/api/assets/?project=${projectId}&limit=100`)
+                    fetchApi(`/api/pipelines/?project=${encodeURIComponent(projectId)}`),
+                    fetchApi(`/api/runs/?project=${encodeURIComponent(projectId)}&limit=100`),
+                    fetchApi(`/api/assets/?project=${encodeURIComponent(projectId)}&limit=100`)
                 ]);
 
                 const pipelinesData = await pipelinesRes.json();
@@ -217,7 +218,7 @@ export function ProjectHierarchy({ projectId }) {
                                                     )}
                                                     <span className="text-xs text-slate-400">{formatDate(run.created)}</span>
                                                     <Link
-                                                        to={`/runs/${run.run_id}`}
+                                                        to={runPath(run.run_id, run.project)}
                                                         className="text-xs text-blue-500 hover:underline"
                                                         onClick={(e) => e.stopPropagation()}
                                                     >
@@ -254,7 +255,7 @@ export function ProjectHierarchy({ projectId }) {
                                                                 <button
                                                                     onClick={(e) => {
                                                                         e.stopPropagation();
-                                                                        downloadArtifactById(artifact.artifact_id);
+                                                                        downloadArtifactById(artifact.artifact_id, artifact.project);
                                                                     }}
                                                                     className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-40"
                                                                     disabled={!artifact.artifact_id}

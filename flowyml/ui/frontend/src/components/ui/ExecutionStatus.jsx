@@ -1,5 +1,5 @@
 import React from 'react';
-import { CheckCircle, XCircle, Clock, Loader, AlertCircle, PlayCircle } from 'lucide-react';
+import { CheckCircle, XCircle, Clock, Loader, AlertCircle, PlayCircle, PauseCircle, StopCircle, SkipForward, HelpCircle } from 'lucide-react';
 
 const statusConfig = {
     completed: {
@@ -61,6 +61,29 @@ const statusConfig = {
     }
 };
 
+const neutral = statusConfig.queued;
+
+function getStatusConfig(status) {
+    const key = status?.toLowerCase();
+    const known = statusConfig[key];
+    if (known) return known;
+    switch (key) {
+        case 'succeeded': return statusConfig.completed;
+        case 'submitted': return { ...statusConfig.pending, label: 'Submitted' };
+        case 'provisioning': return { ...statusConfig.initializing, label: 'Provisioning' };
+        case 'paused': return { ...neutral, label: 'Paused', icon: PauseCircle };
+        case 'cancelling':
+        case 'canceling':
+        case 'stopping': return { ...statusConfig.pending, label: 'Stopping', icon: StopCircle };
+        case 'cancelled':
+        case 'canceled': return { ...neutral, label: 'Cancelled', icon: StopCircle };
+        case 'stopped': return { ...neutral, label: 'Stopped', icon: StopCircle };
+        case 'skipped': return { ...neutral, label: 'Skipped', icon: SkipForward };
+        case 'dead': return { ...statusConfig.failed, label: 'Dead', icon: AlertCircle };
+        default: return { ...neutral, label: status || 'Unknown', icon: HelpCircle };
+    }
+}
+
 export function ExecutionStatus({
     status,
     size = 'md',
@@ -68,7 +91,7 @@ export function ExecutionStatus({
     className = '',
     iconOnly = false
 }) {
-    const config = statusConfig[status?.toLowerCase()] || statusConfig.pending;
+    const config = getStatusConfig(status);
     const Icon = config.icon;
 
     const sizeClasses = {
@@ -110,12 +133,13 @@ export function StatusBadge({ status, className = '' }) {
 
 // Icon-only variant
 export function StatusIcon({ status, size = 16, className = '' }) {
-    const config = statusConfig[status?.toLowerCase()] || statusConfig.pending;
+    const config = getStatusConfig(status);
     const Icon = config.icon;
 
     return (
         <Icon
             size={size}
+            role="img" aria-label={config.label}
             className={`${config.color} ${config.animate ? 'animate-spin' : ''} ${className}`}
         />
     );

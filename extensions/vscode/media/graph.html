@@ -1,0 +1,25 @@
+<header class="graph-head">
+    <div class="page-title"><span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-graph"/></svg></span>
+        <div><h1 id="title">Pipeline DAG</h1><p id="status" class="muted" role="status">Building graph…</p></div></div>
+    <div class="head-actions"><select id="scope" aria-label="Preview pipeline" hidden></select><button id="build" class="quiet" hidden>Build SDK graph</button>
+        <button id="back" class="quiet" hidden><svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg>Run overview</button>
+        <button id="motion" class="quiet" type="button" aria-label="Pause graph motion" title="Pause graph motion"><svg class="icon" aria-hidden="true"><use href="#i-motion"/></svg></button>
+        <button id="refresh" class="quiet" title="Rebuild the graph"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh</button></div>
+</header>
+<div class="feedback"><div id="errors" class="alert" role="alert"></div><details id="checks" hidden><summary id="check-count"></summary><ul id="check-list"></ul></details></div>
+<div class="tools" aria-label="Graph controls">
+    <div class="find"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+        <input id="find" type="search" aria-label="Find a node or asset" placeholder="Find a step or asset" autocomplete="off" spellcheck="false">
+        <span id="matches" class="count" aria-live="polite"></span>
+        <div id="find-actions" hidden><button id="prev" class="quiet" aria-label="Previous match" title="Previous match (Shift+Enter)">↑</button><button id="next" class="quiet" aria-label="Next match" title="Next match (Enter)">↓</button></div>
+    </div>
+    <div class="zoom-tools" aria-label="Zoom controls"><button id="minus" class="quiet" aria-label="Zoom out">−</button><button id="zoom" class="quiet count" aria-label="Reset zoom" title="Reset zoom">100%</button><button id="plus" class="quiet" aria-label="Zoom in">+</button>
+        <button id="fit" class="quiet" title="Fit all nodes in the canvas"><svg class="icon" aria-hidden="true"><use href="#i-fit"/></svg>Fit graph</button></div>
+</div>
+<main class="graph-space">
+    <div class="canvas-pane">
+        <section id="canvas" aria-label="Dependency graph"><div id="sizer"><div id="stage"></div></div><p id="empty" class="empty" hidden></p></section>
+        <button id="minimap" type="button" aria-label="Graph minimap" title="Click to pan. Arrow keys move the view. Enter centers the selected node." hidden><svg id="map" aria-hidden="true"></svg></button>
+    </div>
+    <aside id="detail" aria-label="Node details"></aside>
+</main>

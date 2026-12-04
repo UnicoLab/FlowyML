@@ -1,6 +1,7 @@
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
-from flowyml.ui.backend.dependencies import get_store
+from flowyml.ui.backend.dependencies import iter_metadata_stores
+from flowyml.ui.backend.project_scope import ProjectRecords, select_identity
 
 router = APIRouter()
 
@@ -19,16 +20,14 @@ async def list_traces(
     status: str | None = None,
 ):
     """List traces, optionally filtered by project, event type, model, or status."""
-    store = get_store()
-    traces = store.list_traces(limit=limit, trace_id=trace_id, event_type=event_type, project=project)
-
-    # Apply additional filters not supported by storage layer
-    if model:
-        traces = [t for t in traces if t.get("model") and model.lower() in t["model"].lower()]
-    if status:
-        traces = [t for t in traces if t.get("status") == status]
-
-    return traces
+    records = ProjectRecords(iter_metadata_stores())
+    traces = [
+        event
+        for event, _ in records.trace_rows(project, trace_id=trace_id, event_type=event_type)
+        if (not model or model.lower() in (event.get("model") or "").lower())
+        and (not status or event.get("status") == status)
+    ]
+    return sorted(traces, key=lambda event: event.get("start_time") or 0, reverse=True)[:limit]
 
 
 @router.get("/stats")
@@ -37,8 +36,7 @@ async def trace_stats(project: str | None = None):
 
     Returns total traces, tokens, cost, model distribution, and event type breakdown.
     """
-    store = get_store()
-    traces = store.list_traces(limit=500, project=project)
+    traces = [event for event, _ in ProjectRecords(iter_metadata_stores()).trace_rows(project, summary=True)]
 
     total_tokens = 0
     total_cost = 0.0
@@ -65,7 +63,8 @@ async def trace_stats(project: str | None = None):
         status_counts[st] = status_counts.get(st, 0) + 1
 
     return {
-        "total_traces": len(traces),
+        "total_traces": len({(event["project"], event["trace_id"]) for event in traces}),
+        "total_events": len(traces),
         "total_tokens": total_tokens,
         "total_prompt_tokens": total_prompt_tokens,
         "total_completion_tokens": total_completion_tokens,
@@ -82,34 +81,36 @@ async def list_sessions(
     project: str | None = None,
 ):
     """List session-level traces (aggregated multi-turn sessions)."""
-    store = get_store()
-    # Sessions are stored as event_type='session' or 'genai_session'
-    sessions = store.list_traces(limit=limit, event_type="session", project=project)
-    genai_sessions = store.list_traces(limit=limit, event_type="genai_session", project=project)
-
-    all_sessions = sessions + genai_sessions
-    # Sort by start_time descending
-    all_sessions.sort(key=lambda s: s.get("start_time") or 0, reverse=True)
-    return all_sessions[:limit]
+    records = ProjectRecords(iter_metadata_stores())
+    sessions = [
+        event for event, _ in records.trace_rows(project) if event["event_type"] in {"session", "genai_session"}
+    ]
+    return sorted(sessions, key=lambda event: event.get("start_time") or 0, reverse=True)[:limit]
 
 
 @router.get("/{trace_id}")
-async def get_trace(trace_id: str):
-    """Get a specific trace tree."""
-    store = get_store()
-    events = store.get_trace(trace_id)
-    if not events:
-        raise HTTPException(status_code=404, detail="Trace not found")
-
-    # Reconstruct tree
-    root_events = [e for e in events if not e["parent_id"]]
-
-    def build_tree(event):
-        children = [e for e in events if e["parent_id"] == event["event_id"]]
-        event["children"] = [build_tree(child) for child in children]
-        return event
-
-    return [build_tree(root) for root in root_events]
+def get_trace(trace_id: str, project: str | None = None):
+    records = ProjectRecords(iter_metadata_stores())
+    matches = select_identity(records.trace_rows(project, trace_id=trace_id, details=True), "trace_id", "trace ID")
+    if not matches:
+        raise HTTPException(404, detail="Trace not found")
+    events = sorted((row for row, _ in matches), key=lambda row: row.get("start_time") or 0)
+    by_id = {event["event_id"]: {**event, "children": []} for event in events}
+    roots = []
+    # Attach each node once. Interrupted captures can have missing parents, and
+    # malformed parent cycles must not create recursive response data.
+    parents = {}
+    for key, event in by_id.items():
+        parent = event.get("parent_id")
+        ancestor = parent
+        while ancestor in parents:
+            ancestor = parents[ancestor]
+        if parent in by_id and ancestor != key:
+            by_id[parent]["children"].append(event)
+            parents[key] = parent
+        else:
+            roots.append(event)
+    return roots
 
 
 class TraceEventCreate(BaseModel):
@@ -135,35 +136,49 @@ class TraceEventCreate(BaseModel):
 
 
 @router.post("/")
-async def create_trace_event(event: TraceEventCreate):
-    """Create or update a trace event."""
-    try:
-        store = get_store()
-        store.save_trace_event(event.dict())
-        return {"status": "success", "event_id": event.event_id}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+def create_trace_event(event: TraceEventCreate, project: str | None = None):
+    if project is not None and event.project is not None and project != event.project:
+        raise HTTPException(422, detail="Conflicting project in query and event")
+    records = ProjectRecords(iter_metadata_stores())
+    scope = project if project is not None else event.project
+    copies = select_identity(
+        records.trace_rows(scope, event_id=event.event_id, copies=True),
+        "event_id",
+        "trace event ID",
+    )
+    if copies:
+        if any(row["trace_id"] != event.trace_id for row, _ in copies):
+            raise HTTPException(409, detail="This event ID already belongs to a different trace.")
+        owner = copies[0][0]["project"]
+        stores = [store for _, store in copies]
+    else:
+        same_trace = list(records.trace_rows(scope, trace_id=event.trace_id, copies=True))
+        parents = [(row, store) for row, store in same_trace if row["event_id"] == event.parent_id]
+        source = select_identity(parents or same_trace, "trace_id", "trace ID")
+        owner = source[0][0]["project"] if source else scope or None
+        preferred = source[0][1] if source else None
+        stores = [records.write_store("traces", "event_id", event.event_id, owner, preferred=preferred)]
+    for store in stores:
+        tag = records.project_for_write(owner, store, (owner or "") if copies else scope)
+        store.save_trace_event({**event.model_dump(), "project": tag})
+    return {"status": "success", "event_id": event.event_id}
 
 
 @router.delete("/{trace_id}")
-async def delete_trace(trace_id: str):
-    """Delete all events for a given trace."""
-    store = get_store()
-    try:
-        events = store.get_trace(trace_id)
-        if not events:
-            raise HTTPException(status_code=404, detail="Trace not found")
+def delete_trace(trace_id: str, project: str | None = None):
+    from collections import defaultdict
+    from sqlalchemy import delete
 
-        from sqlalchemy import delete as sql_delete
-
-        with store.engine.connect() as conn:
+    records = ProjectRecords(iter_metadata_stores())
+    matches = select_identity(records.trace_rows(project, trace_id=trace_id, copies=True), "trace_id", "trace ID")
+    if not matches:
+        raise HTTPException(404, detail="Trace not found")
+    in_store = defaultdict(set)
+    for row, store in matches:
+        in_store[store].add(row["event_id"])
+    for store, ids in in_store.items():
+        with store.engine.begin() as conn:
             conn.execute(
-                sql_delete(store.traces).where(store.traces.c.trace_id == trace_id),
+                delete(store.traces).where(store.traces.c.event_id.in_(ids), store.traces.c.trace_id == trace_id),
             )
-            conn.commit()
-
-        return {"status": "deleted", "trace_id": trace_id, "events_deleted": len(events)}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    return {"status": "deleted", "trace_id": trace_id, "events_deleted": len({row["event_id"] for row, _ in matches})}

@@ -408,121 +408,205 @@ def policy_check(stack_name: str | None, env_name: str | None, project: str | No
 
 @click.group("runs")
 def runs_cli() -> None:
-    """Pipeline run audit commands."""
-    pass
+    """Find, inspect, stop, and export recorded pipeline executions."""
+
+
+def _locate_recorded_run(run_id, project):
+    from flowyml.storage.run_stores import AmbiguousRunError, find_stored_run
+    from flowyml.ui.backend.dependencies import iter_metadata_stores
+
+    try:
+        return find_stored_run(run_id, iter_metadata_stores(), project=project)
+    except AmbiguousRunError as exc:
+        raise click.ClickException(f"{exc} Use --project NAME.") from exc
+
+
+@runs_cli.command("stop")
+@click.argument("run_id")
+@click.option("--project", help="Project owning the run")
+def runs_stop(run_id: str, project: str | None) -> None:
+    """Request cancellation of a local or remote pipeline by its FlowyML run ID."""
+    from flowyml.ui.backend.cloud_sync import stop_recorded_run
+
+    run, store = _locate_recorded_run(run_id, project)
+    if not run:
+        raise click.ClickException(f"Run '{run_id}' was not found")
+    try:
+        outcome = stop_recorded_run(run, store)
+    except KeyError as exc:
+        raise click.ClickException(f"Run '{run_id}' was not found") from exc
+    except (ValueError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"{run_id}  {outcome['run_status']}")
 
 
 @runs_cli.command("list")
-@click.option("--limit", default=20, help="Maximum records to show")
+@click.option("--limit", type=click.IntRange(min=1), default=20, show_default=True, help="Maximum runs to show")
 @click.option("--project", help="Filter by project")
-def runs_list(limit: int, project: str | None) -> None:
-    """List recent pipeline run audit records."""
+@click.option("--pipeline", help="Filter by pipeline name")
+@click.option("--status", help="Filter by recorded execution status")
+@click.option("--format", "fmt", type=click.Choice(["table", "json"]), default="table")
+def runs_list(limit: int, project: str | None, pipeline: str | None, status: str | None, fmt: str) -> None:
+    """List local and remote runs by start time using the recorded status."""
+    import json
+    from heapq import nlargest
+    from flowyml.stacks.enterprise.audit import AuditStore
+    from flowyml.storage.run_stores import prefer_run_store, run_project, run_start_timestamp
+    from flowyml.ui.backend.dependencies import iter_metadata_stores
+
+    history = {
+        (record.project or None, record.run_id): {
+            "run_id": record.run_id,
+            "pipeline_name": record.pipeline,
+            "project": record.project,
+            "status": record.status,
+            "start_time": record.started_at,
+            "stack_name": record.stack_name,
+            "environment": record.environment,
+        }
+        for record in AuditStore().list_records(limit=None)
+    }
+    owners = {}
+    for owner, store in iter_metadata_stores():
+        for row in store.iter_run_summaries():
+            row["project"] = run_project(row, owner)
+            key = row["project"], row["run_id"]
+            rank = prefer_run_store(row["project"], owner)
+            if key in owners and rank <= owners[key][0]:
+                continue
+            owners[key] = rank, store
+            summary = history.setdefault(key, {"stack_name": None, "environment": None})
+            summary.update({key: value for key, value in row.items() if value is not None or key not in summary})
+
+    def matches(row):
+        same_status = row["status"] == status or {row["status"], status} == {"completed", "succeeded"}
+        return (
+            (project is None or (row["project"] or "") == project)
+            and (not pipeline or row["pipeline_name"] == pipeline)
+            and (not status or same_status)
+        )
+
+    rows = nlargest(
+        limit,
+        (row for row in history.values() if matches(row)),
+        key=lambda row: (run_start_timestamp(row["start_time"]), row["run_id"], row.get("project") or ""),
+    )
+    for row in rows:
+        _, owner = owners.get((row["project"], row["run_id"]), (None, None))
+        if owner and (not row["stack_name"] or not row["environment"]):
+            run = owner.load_run(row["run_id"]) or {}
+            row["stack_name"] = run.get("stack_name") or row["stack_name"]
+            row["environment"] = run.get("environment") or row["environment"]
+    if fmt == "json":
+        click.echo(json.dumps(rows, indent=2, ensure_ascii=False))
+    elif rows:
+        columns = ["run_id", "pipeline_name", "status", "project", "stack_name", "environment", "start_time"]
+        lines = [["Run ID", "Pipeline", "Status", "Project", "Stack", "Env", "Started"]]
+        lines.extend([str(row.get(col) or "—") for col in columns] for row in rows)
+        widths = [max(map(len, col)) for col in zip(*lines, strict=True)]
+        for line in lines:
+            click.echo("  ".join(cell.ljust(width) for cell, width in zip(line, widths, strict=True)).rstrip())
+    else:
+        click.echo("No matching runs.")
+
+
+def _compact_inspection(run, store):
+    """Keep artifact profiles and attach only the latest worker sample from this run attempt."""
+    artifacts = []
+    for record in run.get("artifacts", []):
+        if isinstance(record, dict):
+            record = {key: value for key, value in record.items() if key != "data"}
+            if isinstance(record.get("properties"), dict):
+                record["properties"] = {
+                    key: value for key, value in record["properties"].items() if key != "_full_data"
+                }
+        artifacts.append(record)
+    result = {**run, "artifacts": artifacts}
+    if not isinstance(run.get("steps"), dict):
+        return result
+
+    samples = getattr(store, "get_step_heartbeats", None)
+    latest = samples(run["run_id"], run.get("start_time")) if callable(samples) else {}
+    steps = {}
+    for name, step in run["steps"].items():
+        if isinstance(step, dict):
+            step = {key: value for key, value in step.items() if key != "source_code"}
+            if name in latest:
+                timestamp, metrics = latest[name]
+                if metrics:
+                    step["telemetry"] = {**metrics, "sampled_at": timestamp, **(step.get("telemetry") or {})}
+        steps[name] = step
+    result["steps"] = steps
+    return result
+
+
+def _run_document(run_id, fmt, project, *, compact=False):
+    import yaml
+    from flowyml.stacks.enterprise.audit import AuditStore
+    from flowyml.storage.run_stores import AmbiguousRunError
+    from flowyml.utils.run_logs import public_run_record
+    from flowyml.utils.serialization import dumps_metadata
+
     try:
-        from flowyml.stacks.enterprise.audit import AuditStore
-        from flowyml.cli.rich_utils import get_console, RICH_AVAILABLE
-
-        store = AuditStore()
-        records = store.list_records(limit=limit)
-
-        if project:
-            records = [r for r in records if r.project == project]
-
-        if not records:
-            recho("[yellow]ℹ️  No audit records found.")
-            return
-
-        console = get_console()
-        if RICH_AVAILABLE and console:
-            from rich.table import Table as RichTable
-            from rich import box as rich_box
-
-            table = RichTable(
-                title=f"[bold cyan]📋 Pipeline Runs ({len(records)})[/bold cyan]",
-                box=rich_box.ROUNDED,
-                border_style="cyan",
-            )
-            table.add_column("Run ID", style="cyan", width=12)
-            table.add_column("Pipeline", style="bold", width=20)
-            table.add_column("Stack", width=15)
-            table.add_column("Env", width=8)
-            table.add_column("Status", width=10)
-            table.add_column("Started", style="dim", width=20)
-
-            for r in records:
-                status_style = {
-                    "succeeded": "[green]✓ succeeded[/green]",
-                    "failed": "[red]✗ failed[/red]",
-                    "running": "[yellow]⏳ running[/yellow]",
-                    "pending": "[dim]⏸ pending[/dim]",
-                }.get(r.status, r.status)
-
-                table.add_row(
-                    r.run_id[:8] + "…",
-                    r.pipeline,
-                    r.stack_name,
-                    r.environment,
-                    status_style,
-                    r.started_at[:19] if r.started_at else "—",
-                )
-            console.print(table)
-        else:
-            for r in records:
-                recho(f"  {r.run_id[:8]} | {r.pipeline} | {r.stack_name} | {r.status}")
-
-    except ImportError:
-        recho("[red]✗ Enterprise stack module not available.", err=True)
-    except Exception as e:
-        recho(f"[red]✗ Error listing runs: {e}", err=True)
+        audit = AuditStore().get(run_id)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    run, store = _locate_recorded_run(run_id, project)
+    if audit and project is not None and (audit.project or "") != project:
+        audit = None
+    if audit and run and (audit.project or None) != run.get("project"):
+        raise click.ClickException(
+            f"{AmbiguousRunError(run_id, (audit.project, run.get('project')))} Use --project NAME.",
+        )
+    if run:
+        run = public_run_record(run)
+    if not run and not audit:
+        raise click.ClickException(f"Run '{run_id}' was not found")
+    if run:
+        run["artifacts"] = store.list_assets(run_id=run_id)
+        run["metric_history"] = store.get_metrics(run_id, include_summary=False)
+        if compact:
+            run = _compact_inspection(run, store)
+    if audit:
+        # Keep the existing audit export fields for enterprise consumers.
+        data = audit.model_dump(mode="json", exclude_none=True)
+        if run:
+            data["execution"] = run
+    else:
+        data = run
+    if fmt == "json":
+        return dumps_metadata(data, indent=2)
+    return yaml.safe_dump(data, sort_keys=False, allow_unicode=True).rstrip("\n")
 
 
 @runs_cli.command("inspect")
 @click.argument("run_id")
-def runs_inspect(run_id: str) -> None:
-    """Show detailed audit information for a pipeline run."""
-    try:
-        from flowyml.stacks.enterprise.audit import AuditStore
-
-        store = AuditStore()
-        record = store.get(run_id)
-
-        if record is None:
-            recho(f"[red]✗ Run '{run_id}' not found.", err=True)
-            return
-
-        import yaml
-
-        data = record.model_dump(mode="json", exclude_none=True)
-        recho(yaml.safe_dump(data, sort_keys=False, default_flow_style=False))
-
-    except ImportError:
-        recho("[red]✗ Enterprise stack module not available.", err=True)
-    except Exception as e:
-        recho(f"[red]✗ Error inspecting run: {e}", err=True)
+@click.option("--format", "fmt", type=click.Choice(["yaml", "json"]), default="yaml")
+@click.option("--project", help="Project owning the run")
+@click.option(
+    "--compact",
+    is_flag=True,
+    help="Omit inline datasets and step source. Include available worker resource samples.",
+)
+def runs_inspect(run_id: str, fmt: str, project: str | None, compact: bool) -> None:
+    """Show recorded steps, metrics, artifacts, and available audit details."""
+    click.echo(_run_document(run_id, fmt, project, compact=compact))
 
 
 @runs_cli.command("export")
 @click.argument("run_id")
 @click.option("--format", "fmt", type=click.Choice(["json", "yaml"]), default="json")
-@click.option("--output", "-o", help="Output file path")
-def runs_export(run_id: str, fmt: str, output: str | None) -> None:
-    """Export an audit record."""
-    try:
-        from flowyml.stacks.enterprise.audit import AuditStore
-
-        store = AuditStore()
-        exported = store.export(run_id, format=fmt)
-
-        if output:
-            with open(output, "w") as f:
-                f.write(exported)
-            recho(f"[green]✓ Exported to {output}")
-        else:
-            recho(exported)
-
-    except ImportError:
-        recho("[red]✗ Enterprise stack module not available.", err=True)
-    except Exception as e:
-        recho(f"[red]✗ Error exporting run: {e}", err=True)
+@click.option("--output", "-o", type=click.Path(dir_okay=False), help="Output file path")
+@click.option("--project", help="Project owning the run")
+def runs_export(run_id: str, fmt: str, output: str | None, project: str | None) -> None:
+    """Write a recorded run and its audit information to a file or stdout."""
+    document = _run_document(run_id, fmt, project)
+    if output is None or output == "-":
+        click.echo(document)
+        return
+    with click.open_file(output, mode="w", encoding="utf-8", atomic=True) as handle:
+        click.echo(document, file=handle)
+    click.echo(f"Exported run to {output}")
 
 
 # ── Registration Helper ──────────────────────────────────────────────

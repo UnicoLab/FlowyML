@@ -170,7 +170,7 @@ Dark-mode web UI with DAG visualization, experiment comparison, model training c
 Build your first pipeline from scratch.
 
 ```bash
-pip install flowyml
+pip install "flowyml[basic]"
 ```
 
 [Get Started →](getting-started.md)

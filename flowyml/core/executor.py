@@ -3,10 +3,15 @@
 import time
 import traceback
 import contextlib
+from contextvars import ContextVar
+from functools import wraps
+from urllib.parse import quote, urlencode
+import logging
 from typing import Any
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
+import sys
 import threading
 import ctypes
 import requests
@@ -25,6 +30,125 @@ class StopExecutionError(Exception):
 StopExecution = StopExecutionError
 
 
+_local_stop = ContextVar("flowyml_local_stop", default=None)
+
+
+class _RunStop:
+    def __init__(self, store, run_id, start_time, parent, files):
+        self.files = files
+        self.store = store
+        self.run_id = run_id
+        self.start_time = start_time
+        self.parent = parent
+        self.signal = threading.Event()
+        self.nested = threading.Event()
+        self.outcomes = {}
+        self.on_step_start = None
+        self.registered = False
+        self.superseded = False
+
+    def save(self, metadata, *, initial=False):
+        guarded = callable(getattr(type(self.store), "save_run_for_attempt", None))
+        if not initial and guarded:
+            if not self.store.save_run_for_attempt(self.run_id, metadata):
+                self.superseded = True
+                self.signal.set()
+                return False
+        else:
+            self.store.save_run(self.run_id, metadata)
+        self.registered = True
+        return True
+
+    def owns_attempt(self):
+        # Older stores and custom executors can still use dashboard heartbeat cancellation.
+        if not self.superseded and callable(getattr(type(self.store), "get_run_status", None)):
+            try:
+                guarded = self.registered and callable(getattr(type(self.store), "save_run_for_attempt", None))
+                from flowyml.storage.remote import RemoteMetadataStore
+                from flowyml.storage.sql import SQLMetadataStore
+
+                identity = {}
+                if self.files and isinstance(self.store, (SQLMetadataStore, RemoteMetadataStore)):
+                    identity["run_file_id"] = self.files.get("run_file_id")
+                    if isinstance(self.store, RemoteMetadataStore):
+                        identity["project"] = self.files.get("project") or ""
+                state = (
+                    self.store.get_run_status(self.run_id, start_time=self.start_time, **identity)
+                    if guarded
+                    else self.store.get_run_status(self.run_id)
+                )
+                if guarded and state is None:
+                    self.superseded = True
+                if self.superseded or state in {"stopping", "stopped", "cancelling", "cancelled"}:
+                    self.signal.set()
+            except Exception:
+                logging.getLogger(__name__).debug("Local stop status unavailable for %s", self.run_id)
+        return not self.superseded
+
+    def requested(self):
+        if not self.signal.is_set():
+            self.owns_attempt()
+        if self.parent and self.parent.requested():
+            self.signal.set()
+        return self.signal.is_set()
+
+
+@contextlib.contextmanager
+def local_stop_scope(store, run_id, start_time, *, files=None):
+    request = _RunStop(store, run_id, start_time, _local_stop.get(), files)
+    if request.parent:
+        request.parent.nested.set()
+    token = _local_stop.set(request)
+    try:
+        yield request
+    finally:
+        _local_stop.reset(token)
+        if request.parent:
+            request.parent.nested.clear()
+
+
+def stop_requested():
+    request = _local_stop.get()
+    return bool(request and request.requested())
+
+
+def local_attempt(run_id):
+    request = _local_stop.get()
+    return request if request and request.run_id == run_id else None
+
+
+def _call_monitored(monitor, function, kwargs):
+    if monitor._cancel_requested.is_set():
+        raise StopExecution
+    return function(**kwargs)
+
+
+def _record_local_outcome(method):
+    @wraps(method)
+    def execute(executor, step, *args, **kwargs):
+        scope = _local_stop.get()
+        if scope is None:
+            return method(executor, step, *args, **kwargs)
+        started = time.monotonic()
+        try:
+            if scope.on_step_start:
+                scope.on_step_start(step.name)
+            result = method(executor, step, *args, **kwargs)
+        except KeyboardInterrupt:
+            scope.outcomes[step.name] = ExecutionResult(
+                step.name,
+                success=False,
+                stopped=True,
+                error="Execution interrupted by user",
+                duration_seconds=time.monotonic() - started,
+            )
+            raise
+        scope.outcomes[step.name] = result
+        return result
+
+    return execute
+
+
 def _async_raise(tid, exctype):
     """Raises an exception in the threads with id tid"""
     if not inspect.isclass(exctype):
@@ -39,6 +163,70 @@ def _async_raise(tid, exctype):
         raise SystemError("PyThreadState_SetAsyncExc failed")
 
 
+class _StepStream:
+    """Tee writes only from a step's own execution context."""
+
+    def __init__(self, stream):
+        from contextvars import ContextVar
+
+        self.stream = stream
+        self.capture = ContextVar("flowyml_log_capture", default=None)
+        self.users = 0
+        # Console logging handlers often bind stderr before a pipeline starts.
+        # Route only those streams through the same context-local tee.
+        root = logging.getLogger()
+        loggers = [root, *root.manager.loggerDict.copy().values()]
+        self.handlers = []
+        for logger in loggers:
+            if isinstance(logger, logging.Logger):
+                for handler in logger.handlers:
+                    if isinstance(handler, logging.StreamHandler) and vars(handler).get("stream") is stream:
+                        handler.setStream(self)
+                        self.handlers.append(handler)
+
+    def restore(self):
+        for handler in self.handlers:
+            if handler.stream is self:
+                handler.setStream(self.stream)
+        self.handlers.clear()
+
+    def write(self, text):
+        target = self.capture.get()
+        if target is not None:
+            target.write(text)
+        return self.stream.write(text)
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+_stream_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def _capture_streams(capture):
+    streams = []
+    with _stream_lock:
+        for name in ("stdout", "stderr"):
+            stream = getattr(sys, name)
+            if not isinstance(stream, _StepStream):
+                stream = _StepStream(stream)
+                setattr(sys, name, stream)
+            stream.users += 1
+            streams.append((name, stream, stream.capture.set(capture)))
+    try:
+        yield
+    finally:
+        with _stream_lock:
+            for name, stream, token in streams:
+                stream.capture.reset(token)
+                stream.users -= 1
+                if not stream.users:
+                    stream.restore()
+                    if getattr(sys, name) is stream:
+                        setattr(sys, name, stream.stream)
+
+
 class LogCapture:
     """Context manager to capture stdout/stderr for streaming to the server."""
 
@@ -47,7 +235,7 @@ class LogCapture:
         self._lock = threading.Lock()
 
     def write(self, text):
-        if text.strip():
+        if text:
             with self._lock:
                 self._buffer.append(text)
 
@@ -79,6 +267,15 @@ class MonitorThread(threading.Thread):
         self.log_capture = log_capture
         self.interval = interval
         self._stop_event = threading.Event()
+        self._cancel_requested = threading.Event()
+        self._run_stop = _local_stop.get()
+        self.run_files = self._run_stop.files if self._run_stop else None
+        self.callback_fields = {"run_start_time": self._run_stop.start_time} if self._run_stop else {}
+        if self.run_files and self.run_files.get("run_file_id"):
+            self.callback_fields["run_file_id"] = self.run_files["run_file_id"]
+        project = (self.run_files or {}).get("project")
+        self.project_query = "?" + urlencode({"project": project}) if project else ""
+        self.guard_user_call = False
         # Get UI server URL from configuration (supports env vars, config, centralized deployments)
         try:
             from flowyml.ui.utils import get_ui_server_url
@@ -87,6 +284,9 @@ class MonitorThread(threading.Thread):
         except Exception:
             # Fallback to environment variable or default
             self.api_url = os.getenv("FLOWYML_SERVER_URL", "http://localhost:8080")
+        self.step_url = (
+            f"{self.api_url.rstrip('/')}/api/runs/{quote(run_id, safe='')}/steps/{quote(step_name, safe='')}"
+        )
 
     def stop(self, error: str | None = None):
         """Stop the monitor thread.
@@ -105,37 +305,75 @@ class MonitorThread(threading.Thread):
         lines = self.log_capture.get_and_clear()
         if not lines:
             return
+        if self._run_stop and not self._run_stop.owns_attempt():
+            return
 
         content = "".join(lines)
+        from flowyml.utils.config import get_config
+        from flowyml.utils.run_logs import step_log_path
+
+        with contextlib.suppress(OSError):
+            path = step_log_path(get_config().runs_dir, self.run_id, self.step_name, worker=True, run=self.run_files)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(content)
         with contextlib.suppress(Exception):
             requests.post(
-                f"{self.api_url}/api/runs/{self.run_id}/steps/{self.step_name}/logs",
+                f"{self.step_url}/logs{self.project_query}",
                 json={
                     "content": content,
                     "level": level,
                     "timestamp": datetime.now().isoformat(),
+                    **self.callback_fields,
                 },
                 timeout=2,
             )
 
     def _send_error(self, error: str):
         """Send error message to the server."""
+        if self._run_stop and not self._run_stop.owns_attempt():
+            return
         with contextlib.suppress(Exception):
             requests.post(
-                f"{self.api_url}/api/runs/{self.run_id}/steps/{self.step_name}/logs",
+                f"{self.step_url}/logs{self.project_query}",
                 json={
                     "content": f"ERROR: {error}",
                     "level": "ERROR",
                     "timestamp": datetime.now().isoformat(),
+                    **self.callback_fields,
                 },
                 timeout=2,
             )
 
+    def _interrupt(self):
+        self._cancel_requested.set()
+        if self._run_stop:
+            self._run_stop.signal.set()
+            if self._run_stop.nested.is_set():
+                return
+        if self._stop_event.is_set():
+            return
+        if self.guard_user_call:
+            # A late heartbeat must never interrupt result persistence, retries or the next
+            # step on a reused thread. Nested local pipelines have their own active monitor.
+            frame = sys._current_frames().get(self.target_tid)
+            while frame is not None and frame.f_code is not _call_monitored.__code__:
+                frame = frame.f_back
+            if frame is None or frame.f_locals.get("monitor") is not self:
+                return
+        _async_raise(self.target_tid, StopExecution)
+
     def run(self):
+        process = None
         while not self._stop_event.is_set():
             try:
+                if self._run_stop and self._run_stop.requested():
+                    self._interrupt()
+                    break
                 # Collect metrics
-                process = psutil.Process()
+                first_sample = process is None
+                if first_sample:
+                    process = psutil.Process()
                 with process.oneshot():
                     cpu_percent = process.cpu_percent(interval=None)
                     memory_info = process.memory_info()
@@ -143,12 +381,13 @@ class MonitorThread(threading.Thread):
 
                 # Send heartbeat with metrics
                 response = requests.post(
-                    f"{self.api_url}/api/runs/{self.run_id}/steps/{self.step_name}/heartbeat",
+                    f"{self.step_url}/heartbeat{self.project_query}",
                     json={
                         "step_name": self.step_name,
                         "status": "running",
+                        **self.callback_fields,
                         "metrics": {
-                            "cpu_percent": cpu_percent,
+                            **({} if first_sample else {"cpu_percent": cpu_percent}),
                             "memory_mb": memory_mb,
                             "timestamp": datetime.now().isoformat(),
                         },
@@ -158,8 +397,7 @@ class MonitorThread(threading.Thread):
                 if response.status_code == 200:
                     data = response.json()
                     if data.get("action") == "stop":
-                        print(f"Received stop signal for step {self.step_name}")
-                        _async_raise(self.target_tid, StopExecution)
+                        self._interrupt()
                         break
             except Exception:
                 pass  # Ignore heartbeat failures
@@ -169,11 +407,13 @@ class MonitorThread(threading.Thread):
 
             self._stop_event.wait(self.interval)
 
-        # Final log flush
+        # Include the traceback in the same durable stream as the worker output.
+        if self.log_capture and getattr(self, "_final_error", None):
+            self.log_capture.write(f"\n{self._final_error}\n")
         self._flush_logs()
 
         # Send error if there was one
-        if hasattr(self, "_final_error") and self._final_error:
+        if not self.log_capture and getattr(self, "_final_error", None):
             self._send_error(self._final_error)
 
 
@@ -195,10 +435,94 @@ class ExecutionResult:
     artifact_uri: str | None = None
     retries: int = 0
     timestamp: datetime = None
+    stopped: bool = False
+    artifact_uris: dict[str, str] = field(default_factory=dict)
+    telemetry: dict[str, float] = field(default_factory=dict)
+
+    @property
+    def status(self):
+        if self.skipped:
+            return "skipped"
+        if self.stopped:
+            return "stopped"
+        if self.cached:
+            return "cached"
+        return "completed" if self.success else "failed"
 
     def __post_init__(self):
         if self.timestamp is None:
             self.timestamp = datetime.now()
+
+
+def _worker_resources(cpu_start: float, wall_start: float) -> dict[str, float]:
+    """Measure the worker process over this execution interval, including retries."""
+    cpu = max(0.0, time.process_time() - cpu_start)
+    elapsed = time.perf_counter() - wall_start
+    result = {"process_cpu_seconds": cpu, "sampled_at": time.time()}
+    if elapsed > 0:
+        result["average_cpu_percent"] = 100 * cpu / elapsed
+    with contextlib.suppress(psutil.Error, OSError):
+        result["memory_mb"] = psutil.Process().memory_info().rss / (1024 * 1024)
+    return result
+
+
+def _materialize_step_outputs(step, value, store, run_id, project):
+    """Persist each named output, retaining the aggregate URI for existing callers."""
+    from flowyml.assets.base import Asset
+    from flowyml.core.step import named_outputs
+    from flowyml.storage.artifacts import LocalArtifactStore
+
+    uris = {}
+    if not run_id or value is None or not callable(getattr(store, "materialize", None)):
+        return None, uris
+    outputs = named_outputs(step.outputs, value) if step.outputs else {f"{step.name}_output": value}
+    local_bundles = getattr(type(store), "materialize", None) is LocalArtifactStore.materialize
+    scope = local_attempt(run_id) if local_bundles else None
+    attempt = {"run_start_time": scope.start_time} if scope else {}
+
+    def save(name, obj, *, aggregate=False):
+        try:
+            if aggregate and local_bundles:
+                location = store.materialize_aggregate(
+                    obj=obj,
+                    name=name,
+                    run_id=run_id,
+                    step_name=step.name,
+                    project_name=project,
+                    outputs=outputs,
+                    uris=uris,
+                    **attempt,
+                )
+            else:
+                location = store.materialize(
+                    obj=obj,
+                    name=name,
+                    run_id=run_id,
+                    step_name=step.name,
+                    project_name=project,
+                    **attempt,
+                )
+            return str(location) if location else None
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Could not materialize %s.%s: %s", step.name, name, exc)
+            return None
+
+    for name, obj in outputs.items():
+        if obj is None or isinstance(obj, Asset) and not obj.upload:
+            continue
+        uri = save(name, obj)
+        if uri:
+            uris[name] = uri
+    if len(step.outputs) <= 1:
+        return next(iter(uris.values()), None), uris
+    # Keep a multi-output result reloadable in its original shape. Respect
+    # individual assets that opted out of storage, including inside the aggregate.
+    if any(isinstance(obj, Asset) and not obj.upload for obj in outputs.values()):
+        return None, uris
+    aggregate = "output"
+    while aggregate in outputs:
+        aggregate = "_" + aggregate
+    return save(aggregate, value, aggregate=True), uris
 
 
 class Executor:
@@ -264,6 +588,7 @@ class Executor:
 class LocalExecutor(Executor):
     """Local executor - runs steps in the current process."""
 
+    @_record_local_outcome
     def execute_step(
         self,
         step,
@@ -291,7 +616,9 @@ class LocalExecutor(Executor):
             ExecutionResult with output or error
         """
         start_time = time.time()
-        retries = 0
+        cpu_start, wall_start = time.process_time(), time.perf_counter()
+        if stop_requested():
+            return ExecutionResult(step_name=step.name, success=False, skipped=True, stopped=True)
 
         # Check condition
         if step.condition:
@@ -325,6 +652,14 @@ class LocalExecutor(Executor):
                         duration_seconds=duration,
                         skipped=True,
                     )
+            except StopExecution:
+                return ExecutionResult(
+                    step_name=step.name,
+                    success=False,
+                    stopped=True,
+                    error="Execution stopped by user",
+                    duration_seconds=time.time() - start_time,
+                )
             except Exception as e:
                 # If condition check fails, treat as step failure
                 duration = time.time() - start_time
@@ -336,11 +671,27 @@ class LocalExecutor(Executor):
                 )
 
         # Check cache
+        cache_key = None
         if cache_store and step.cache:
             cache_key = step.get_cache_key(inputs, context_params=context_params)
-            cached_result = cache_store.get(cache_key)
+            cached_result = cache_store.get(cache_key) if cache_key is not None else None
 
             if cached_result is not None:
+                scope = local_attempt(run_id)
+                if scope and not scope.owns_attempt():
+                    return ExecutionResult(
+                        step_name=step.name,
+                        success=False,
+                        stopped=True,
+                        error="Execution attempt was replaced",
+                    )
+                artifact_uri, artifact_uris = _materialize_step_outputs(
+                    step,
+                    cached_result,
+                    artifact_store,
+                    run_id,
+                    project_name,
+                )
                 duration = time.time() - start_time
                 return ExecutionResult(
                     step_name=step.name,
@@ -348,13 +699,27 @@ class LocalExecutor(Executor):
                     output=cached_result,
                     duration_seconds=duration,
                     cached=True,
+                    artifact_uri=artifact_uri,
+                    artifact_uris=artifact_uris,
+                    telemetry=_worker_resources(cpu_start, wall_start),
                 )
 
         # Execute with retry
         max_retries = step.retry
         last_error = None
+        retries = 0
 
         for attempt in range(max_retries + 1):
+            if attempt and stop_requested():
+                return ExecutionResult(
+                    step_name=step.name,
+                    success=False,
+                    stopped=True,
+                    error="Execution stopped by user",
+                    duration_seconds=time.time() - start_time,
+                    retries=retries,
+                )
+            retries = attempt
             try:
                 # Prepare arguments
                 kwargs = {**inputs, **context_params}
@@ -362,25 +727,18 @@ class LocalExecutor(Executor):
                 # Execute step
                 monitor_thread = None
                 log_capture = None
-                original_stdout = None
-                original_stderr = None
+                failure = None
                 try:
                     # Start monitoring thread with log capture if run_id is present
                     if run_id:
-                        import sys
-
                         log_capture = LogCapture()
-                        original_stdout = sys.stdout
-                        original_stderr = sys.stderr
-                        sys.stdout = log_capture
-                        sys.stderr = log_capture
-
                         monitor_thread = MonitorThread(
                             run_id=run_id,
                             step_name=step.name,
                             target_tid=threading.get_ident(),
                             log_capture=log_capture,
                         )
+                        monitor_thread.guard_user_call = True
                         monitor_thread.start()
 
                     # Filter kwargs to only what the function accepts
@@ -388,55 +746,48 @@ class LocalExecutor(Executor):
                     # Handle *args/**kwargs if needed, but for now strict matching is safer for steps
                     filtered_kwargs = {k: v for k, v in kwargs.items() if k in func_sig.parameters}
 
-                    result = step.func(**filtered_kwargs)
+                    with _capture_streams(log_capture) if log_capture else contextlib.nullcontext():
+                        result = (
+                            _call_monitored(monitor_thread, step.func, filtered_kwargs)
+                            if monitor_thread
+                            else step.func(**filtered_kwargs)
+                        )
                 except StopExecution:
                     duration = time.time() - start_time
                     return ExecutionResult(
                         step_name=step.name,
                         success=False,
                         error="Execution stopped by user",
+                        stopped=True,
                         duration_seconds=duration,
                         retries=retries,
                     )
+                except Exception:
+                    failure = traceback.format_exc()
+                    raise
                 finally:
-                    # Restore stdout/stderr
-                    if original_stdout:
-                        import sys
-
-                        sys.stdout = original_stdout
-                    if original_stderr:
-                        import sys
-
-                        sys.stderr = original_stderr
-
-                    # Stop monitor thread (only if not already stopped in exception handler)
-                    if monitor_thread and not monitor_thread._stop_event.is_set():
-                        monitor_thread.stop()
+                    if monitor_thread:
+                        monitor_thread.stop(error=failure)
                         monitor_thread.join()
 
-                # Materialize output if artifact store is available
-                # Only upload if the result is an Asset with upload=True
-                artifact_uri = None
-                if artifact_store and result is not None and run_id:
-                    # Check if result is an Asset and respects upload flag
-                    should_upload = True
-                    try:
-                        from flowyml.assets.base import Asset
+                attempt_scope = local_attempt(run_id)
+                if attempt_scope and not attempt_scope.owns_attempt():
+                    return ExecutionResult(
+                        step_name=step.name,
+                        success=False,
+                        stopped=True,
+                        error="Execution attempt was replaced",
+                        duration_seconds=time.time() - start_time,
+                        retries=retries,
+                    )
 
-                        if isinstance(result, Asset):
-                            should_upload = getattr(result, "upload", False)
-                    except ImportError:
-                        pass
-
-                    if should_upload:
-                        with contextlib.suppress(Exception):
-                            artifact_uri = artifact_store.materialize(
-                                obj=result,
-                                name="output",  # Default name for single output
-                                run_id=run_id,
-                                step_name=step.name,
-                                project_name=project_name,
-                            )
+                artifact_uri, artifact_uris = _materialize_step_outputs(
+                    step,
+                    result,
+                    artifact_store,
+                    run_id,
+                    project_name,
+                )
 
                 # Type-based artifact routing
                 routing_result = None
@@ -486,8 +837,7 @@ class LocalExecutor(Executor):
                     pass  # Catalog registration failed, don't block execution
 
                 # Cache result
-                if cache_store and step.cache:
-                    cache_key = step.get_cache_key(inputs, context_params=context_params)
+                if cache_key is not None:
                     cache_store.set_value(
                         cache_key,
                         result,
@@ -503,24 +853,25 @@ class LocalExecutor(Executor):
                     duration_seconds=duration,
                     retries=retries,
                     artifact_uri=artifact_uri,
+                    artifact_uris=artifact_uris,
+                    telemetry=_worker_resources(cpu_start, wall_start),
                 )
 
             except Exception as e:
                 last_error = str(e)
                 error_traceback = traceback.format_exc()
-                retries += 1
 
                 if attempt < max_retries:
                     # Wait before retry (exponential backoff)
                     wait_time = 2**attempt
-                    time.sleep(wait_time)
+                    if _local_stop.get() is None:
+                        time.sleep(wait_time)
+                    else:
+                        for _ in range(wait_time):
+                            if stop_requested():
+                                break
+                            time.sleep(1)
                     continue
-
-                # All retries exhausted - send error to logs
-                if monitor_thread:
-                    monitor_thread.stop(error=f"{last_error}\n{error_traceback}")
-                    monitor_thread.join()
-                    monitor_thread = None  # Prevent double-stop in finally
 
                 duration = time.time() - start_time
                 return ExecutionResult(
@@ -529,6 +880,7 @@ class LocalExecutor(Executor):
                     error=f"{last_error}\n{error_traceback}",
                     duration_seconds=duration,
                     retries=retries,
+                    telemetry=_worker_resources(cpu_start, wall_start),
                 )
 
         # Should never reach here
@@ -646,28 +998,19 @@ class LocalExecutor(Executor):
                     skip_result = ExecutionResult(
                         step_name=remaining_name,
                         success=True,  # Set to True since skipped steps technically don't fail
-                        error="Skipped due to earlier failure in group",
+                        error="Skipped because the run stopped"
+                        if result.stopped
+                        else "Skipped due to earlier failure in group",
                         skipped=True,
                     )
                     results.append(skip_result)
                 break
 
             # Store outputs for next steps in group
-            if result.output is not None:
-                if len(step.outputs) == 1:
-                    step_outputs[step.outputs[0]] = result.output
-                elif isinstance(result.output, (list, tuple)) and len(result.output) == len(
-                    step.outputs,
-                ):
-                    for name, val in zip(step.outputs, result.output, strict=False):
-                        step_outputs[name] = val
-                elif isinstance(result.output, dict):
-                    for name in step.outputs:
-                        if name in result.output:
-                            step_outputs[name] = result.output[name]
-                else:
-                    if step.outputs:
-                        step_outputs[step.outputs[0]] = result.output
+            if not result.skipped and (result.output is not None or step.outputs):
+                from flowyml.core.step import named_outputs
+
+                step_outputs.update(named_outputs(step.outputs, result.output))
 
         return results
 

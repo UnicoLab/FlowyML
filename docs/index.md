@@ -751,7 +751,7 @@ fml-notebook dev  # 🔥 Launch with hot-reload
 === "Quick Install"
 
     ```bash
-    pip install flowyml
+    pip install "flowyml[basic]"
     ```
 
 === "Full Install (Recommended)"

@@ -22,7 +22,7 @@ This step-by-step tutorial shows you how to build a production-ready ML pipeline
 
 ```bash
 # Basic installation
-pip install flowyml
+pip install "flowyml[basic]"
 
 # With ML and GCP support
 pip install flowyml[tensorflow,gcp]

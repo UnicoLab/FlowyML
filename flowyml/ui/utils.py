@@ -3,6 +3,7 @@
 import os
 import socket
 import http.client
+from urllib.parse import quote, urlencode
 
 # Common ports to check for FlowyML unified server (backend serves frontend too)
 # Priority order: 8080 (default), then alternates if port is busy
@@ -225,11 +226,24 @@ def get_ui_url(host: str = "localhost", port: int | None = None) -> str | None:
     return None
 
 
-def get_run_url(run_id: str, host: str = "localhost", port: int | None = None) -> str | None:
+def build_run_url(base_url: str, run_id: str, project: str | None = None) -> str:
+    """Encode the ID and optional project as the dashboard expects them."""
+    path = f"{base_url.rstrip('/')}/runs/{quote(run_id, safe='')}"
+    return f"{path}?{urlencode({'project': project})}" if project is not None else path
+
+
+def get_run_url(
+    run_id: str,
+    host: str = "localhost",
+    port: int | None = None,
+    *,
+    project: str | None = None,
+) -> str | None:
     """Get the URL to view a specific pipeline run.
 
     Args:
         run_id: ID of the pipeline run
+        project: Owning project, or an empty string for an unassigned run
         host: Host of the UI server (default: localhost)
         port: Port of the UI server (default: auto-discover)
 
@@ -238,7 +252,7 @@ def get_run_url(run_id: str, host: str = "localhost", port: int | None = None) -
     """
     base_url = get_ui_url(host, port)
     if base_url:
-        return f"{base_url}/runs/{run_id}"
+        return build_run_url(base_url, run_id, project)
     return None
 
 

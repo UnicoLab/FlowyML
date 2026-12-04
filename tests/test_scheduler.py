@@ -5,13 +5,17 @@ Tests for scheduling functionality.
 import unittest
 import time
 import threading
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from datetime import datetime, timedelta
-from flowyml.core.scheduler import PipelineScheduler, Schedule
+from flowyml.core.scheduler import PipelineScheduler, Schedule, SchedulerConfig
 
 
 class TestPipelineScheduler(unittest.TestCase):
     def setUp(self):
-        self.scheduler = PipelineScheduler()
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.scheduler = PipelineScheduler(SchedulerConfig(db_path=str(Path(directory.name) / "schedules.db")))
         self.execution_count = 0
 
     def tearDown(self):

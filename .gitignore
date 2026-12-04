@@ -13,12 +13,16 @@ lib/
 lib64/
 parts/
 sdist/
+/dist/
+/light/dist/
+/runtime/dist/
 var/
 wheels/
 *.egg-info/
 .installed.cfg
 *.egg
 .flowyml/
+.flowyml-light/
 .claude/
 
 # docs
@@ -26,6 +30,7 @@ site/
 analysis/
 zenml*
 !ZenMLIntegration.jsx
+!flowyml/stacks/zenml_bridge.py
 
 # Flowy specific
 .flowy/

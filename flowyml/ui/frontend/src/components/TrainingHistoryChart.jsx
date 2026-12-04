@@ -13,7 +13,7 @@ import {
     Brush,
     ReferenceLine,
 } from 'recharts';
-import { TrendingUp, TrendingDown, Target, Zap, Activity, Eye, EyeOff, ZoomIn, ZoomOut, Maximize2, BarChart3 } from 'lucide-react';
+import { TrendingUp, TrendingDown, Minus, Target, Zap, Activity, Eye, EyeOff, ZoomIn, ZoomOut, Maximize2, BarChart3 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 
 // Beautiful color palette for dynamic metric assignment
@@ -64,9 +64,9 @@ const CustomTooltip = ({ active, payload, label }) => {
 };
 
 // Animated metric card
-function MetricCard({ icon: Icon, label, value, trend, color, subValue }) {
-    const isPositive = trend === 'up';
-    const TrendIcon = isPositive ? TrendingUp : TrendingDown;
+function MetricCard({ icon: Icon, label, value, trend, lowerIsBetter = false, color, subValue }) {
+    const improving = trend === (lowerIsBetter ? 'down' : 'up');
+    const TrendIcon = trend === 'stable' ? Minus : trend === 'up' ? TrendingUp : TrendingDown;
 
     return (
         <motion.div
@@ -93,9 +93,9 @@ function MetricCard({ icon: Icon, label, value, trend, color, subValue }) {
                         {typeof value === 'number' ? value.toFixed(4) : value}
                     </span>
                     {trend && (
-                        <div className={`flex items-center gap-1 text-xs ${isPositive ? 'text-emerald-600' : 'text-rose-600'}`}>
+                        <div className={`flex items-center gap-1 text-xs ${trend === 'stable' ? 'text-slate-500' : improving ? 'text-emerald-600' : 'text-rose-600'}`}>
                             <TrendIcon size={12} />
-                            <span className="font-medium">{isPositive ? 'Improving' : 'Degrading'}</span>
+                            <span className="font-medium">{trend === 'stable' ? 'Stable' : improving ? 'Improving' : 'Degrading'}</span>
                         </div>
                     )}
                 </div>
@@ -133,6 +133,7 @@ function MetricToggle({ metric, color, visible, onToggle }) {
     return (
         <button
             onClick={onToggle}
+            aria-pressed={visible}
             className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium transition-all ${
                 visible
                     ? 'bg-white dark:bg-slate-700 shadow-sm border border-slate-200 dark:border-slate-600'
@@ -195,34 +196,27 @@ function InteractiveChart({
     isLossLike = true,
 }) {
     const [scale, setScale] = useState(defaultScale);
-    const [visibleMetrics, setVisibleMetrics] = useState(() =>
-        metrics.reduce((acc, m) => ({ ...acc, [m]: true }), {})
-    );
-    const [brushRange, setBrushRange] = useState(null);
+    const [hiddenMetrics, setHiddenMetrics] = useState({});
     const [isExpanded, setIsExpanded] = useState(false);
 
     const toggleMetric = useCallback((metric) => {
-        setVisibleMetrics(prev => ({ ...prev, [metric]: !prev[metric] }));
+        setHiddenMetrics(prev => ({ ...prev, [metric]: !prev[metric] }));
     }, []);
 
-    // Transform data for log scale (add small offset to avoid log(0))
+    // A logarithmic scale can display only positive observations.
     const transformedData = useMemo(() => {
         if (scale !== 'log') return data;
         return data.map(point => {
             const newPoint = { ...point };
             metrics.forEach(metric => {
                 const displayName = formatMetricName(metric);
-                if (newPoint[displayName] !== undefined && newPoint[displayName] > 0) {
-                    newPoint[displayName] = newPoint[displayName];
-                } else if (newPoint[displayName] !== undefined) {
-                    newPoint[displayName] = 1e-10; // Small value for log scale
-                }
+                if (!(newPoint[displayName] > 0)) newPoint[displayName] = null;
             });
             return newPoint;
         });
     }, [data, metrics, scale]);
 
-    const visibleMetricsList = metrics.filter(m => visibleMetrics[m]);
+    const visibleMetricsList = metrics.filter(m => !hiddenMetrics[m]);
     const chartHeight = isExpanded ? 400 : (compact ? 200 : 300);
 
     if (metrics.length === 0) return null;
@@ -266,7 +260,7 @@ function InteractiveChart({
                         key={metric}
                         metric={formatMetricName(metric)}
                         color={METRIC_COLORS[idx % METRIC_COLORS.length].main}
-                        visible={visibleMetrics[metric]}
+                        visible={!hiddenMetrics[metric]}
                         onToggle={() => toggleMetric(metric)}
                     />
                 ))}
@@ -330,7 +324,7 @@ function InteractiveChart({
                         />
 
                         {metrics.map((metric, idx) => (
-                            visibleMetrics[metric] && (
+                            !hiddenMetrics[metric] && (
                                 <Area
                                     key={metric}
                                     type="monotone"
@@ -384,7 +378,9 @@ export function TrainingHistoryChart({ trainingHistory, title = "Training Histor
             return point;
         });
 
-        const metrics = Object.keys(trainingHistory).filter(k => k !== 'epochs' && trainingHistory[k]?.length > 0);
+        const metrics = Object.keys(trainingHistory).filter(k =>
+            k !== 'epochs' && Array.isArray(trainingHistory[k]) && trainingHistory[k].some(Number.isFinite)
+        );
         const groups = groupMetrics(metrics);
 
         const summaryData = {
@@ -393,18 +389,18 @@ export function TrainingHistoryChart({ trainingHistory, title = "Training Histor
         };
 
         metrics.forEach(metric => {
-            const values = trainingHistory[metric];
-            if (!values || values.length === 0) return;
+            const values = trainingHistory[metric].filter(Number.isFinite);
 
             const lastValue = values[values.length - 1];
             const isLossLike = metric.includes('loss') || metric.includes('mae') || metric.includes('mse') || metric.includes('error');
-            const bestValue = isLossLike ? Math.min(...values) : Math.max(...values);
+            const bestValue = values.reduce((best, value) => (isLossLike ? Math.min(best, value) : Math.max(best, value)));
+            const change = lastValue - values[values.length - 2];
 
             summaryData.metrics[metric] = {
                 final: lastValue,
                 best: bestValue,
                 isLossLike,
-                trend: values.length > 1 ? (values[values.length - 1] < values[values.length - 2] ? 'down' : 'up') : null,
+                trend: values.length < 2 ? null : change === 0 ? 'stable' : change < 0 ? 'down' : 'up',
             };
         });
 
@@ -445,6 +441,7 @@ export function TrainingHistoryChart({ trainingHistory, title = "Training Histor
                             label="Best Val Loss"
                             value={summary.metrics.val_loss.best}
                             trend={summary.metrics.val_loss.trend}
+                            lowerIsBetter
                             color={METRIC_COLORS[1].main}
                         />
                     )}
@@ -454,6 +451,7 @@ export function TrainingHistoryChart({ trainingHistory, title = "Training Histor
                             label="Best Val MAE"
                             value={summary.metrics.val_mae.best}
                             trend={summary.metrics.val_mae.trend}
+                            lowerIsBetter
                             color={METRIC_COLORS[4].main}
                         />
                     )}

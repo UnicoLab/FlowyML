@@ -14,6 +14,23 @@ from flowyml.ui.backend.auth import token_manager
 from tests.base import BaseTestCase
 
 
+def test_console_trace_follows_the_current_diagnostic_stream():
+    from contextlib import redirect_stderr, redirect_stdout
+    from io import StringIO
+    from unittest.mock import Mock
+
+    from opentelemetry.sdk.trace.export import SpanExportResult
+    from flowyml.ui.backend.main import DiagnosticSpanExporter
+
+    with StringIO() as original:
+        exporter = DiagnosticSpanExporter(out=original)
+    span = Mock()
+    span.to_json.return_value = "trace"
+    with redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as diagnostics:
+        assert exporter.export([span]) == SpanExportResult.SUCCESS
+        assert output.getvalue() == "" and diagnostics.getvalue().strip() == "trace"
+
+
 class TestMetricsAPI(BaseTestCase):
     """Ensure metrics endpoints integrate with projects and tokens."""
 
@@ -97,3 +114,15 @@ class TestMetricsAPI(BaseTestCase):
         self.assertEqual(resp.status_code, 200)
         project_metrics = resp.json()["metrics"]
         self.assertEqual(len(project_metrics), 2)  # precision + recall
+
+        # Logging unchanged measurements again is a new observation, even within
+        # the same second. The shared and project copies each represent it once.
+        resp = self.request(
+            "POST",
+            "/api/metrics/log",
+            headers={"Authorization": f"Bearer {self.write_token}"},
+            json=payload,
+        )
+        self.assertEqual(resp.status_code, 200)
+        repeated = self.request("GET", "/api/projects/demo-project/metrics?model_name=classifier-v1").json()["metrics"]
+        self.assertCountEqual([row["metric_name"] for row in repeated], ["precision", "recall"] * 2)

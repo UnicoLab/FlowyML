@@ -14,7 +14,7 @@ export function ProjectPipelinesList({ projectId }) {
             try {
                 // In a real scenario, we would filter by project ID
                 // For now, we'll fetch all and filter client-side or assume the API handles it
-                const response = await fetchApi(`/api/pipelines/?project=${projectId}`);
+                const response = await fetchApi(`/api/pipelines/?project=${encodeURIComponent(projectId)}`);
                 const data = await response.json();
                 // API returns {pipelines: [...]}
                 setPipelines(Array.isArray(data?.pipelines) ? data.pipelines : []);
@@ -35,7 +35,7 @@ export function ProjectPipelinesList({ projectId }) {
             header: 'Pipeline Name',
             key: 'name',
             render: (pipeline) => (
-                <Link to={`/pipelines/${pipeline.id || pipeline.name}`} className="flex items-center gap-3 group">
+                <Link to={`/pipelines?name=${encodeURIComponent(pipeline.name)}`} className="flex items-center gap-3 group">
                     <div className="p-2 bg-blue-500/10 rounded-lg group-hover:bg-blue-500/20 transition-colors">
                         <Activity className="w-4 h-4 text-blue-500" />
                     </div>
@@ -72,7 +72,7 @@ export function ProjectPipelinesList({ projectId }) {
             columns={columns}
             initialView="table"
             renderGrid={(pipeline) => (
-                <Link to={`/pipelines/${pipeline.id || pipeline.name}`} className="block">
+                <Link to={`/pipelines?name=${encodeURIComponent(pipeline.name)}`} className="block">
                     <div className="group p-5 bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-500/50 hover:shadow-md transition-all duration-300">
                         <div className="flex items-start justify-between mb-4">
                             <div className="p-2.5 bg-blue-50 dark:bg-blue-900/20 rounded-lg group-hover:bg-blue-100 dark:group-hover:bg-blue-900/40 transition-colors">

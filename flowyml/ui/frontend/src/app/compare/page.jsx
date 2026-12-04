@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { useSearchParams, Link } from 'react-router-dom';
-import { fetchApi } from '../../utils/api';
+import { fetchProjectData } from '../../utils/projectData';
+import { comparedRuns, runApiPath, runKey, runPath } from '../../utils/runPath';
 import { ArrowLeft, PlayCircle, Clock, Calendar, CheckCircle, XCircle, AlertTriangle, Activity, ArrowRight, Layers } from 'lucide-react';
 import { Card } from '../../components/ui/Card';
 import { Badge } from '../../components/ui/Badge';
@@ -14,43 +15,24 @@ export function RunComparisonPage() {
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
 
-    const runIdsParam = searchParams.get('runs');
-    const run1Id = searchParams.get('run1');
-    const run2Id = searchParams.get('run2');
-
-    // Normalize run IDs from different possible query params
-    const runIds = runIdsParam
-        ? runIdsParam.split(',').filter(Boolean)
-        : [run1Id, run2Id].filter(Boolean);
-
+    const query = searchParams.toString();
     useEffect(() => {
-        if (runIds.length < 2) {
+        const references = comparedRuns(new URLSearchParams(query));
+        if (references.length < 2) {
             setError('Please select at least two runs to compare.');
             setLoading(false);
             return;
         }
-        fetchData();
-    }, [runIdsParam, run1Id, run2Id]);
-
-    const fetchData = async () => {
+        const controller = new AbortController();
+        setRuns([]);
+        setError(null);
         setLoading(true);
-        try {
-            const promises = runIds.map(id => fetchApi(`/api/runs/${id}`));
-            const responses = await Promise.all(promises);
-
-            const data = [];
-            for (const res of responses) {
-                if (!res.ok) throw new Error('Failed to fetch run details');
-                data.push(await res.json());
-            }
-
-            setRuns(data);
-        } catch (err) {
-            setError(err.message);
-        } finally {
-            setLoading(false);
-        }
-    };
+        Promise.all(references.map(run => fetchProjectData(runApiPath(run.run_id, run.project), controller.signal)))
+            .then(data => { if (!controller.signal.aborted) setRuns(data); })
+            .catch(error => { if (!controller.signal.aborted) setError(error.message); })
+            .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+        return () => controller.abort();
+    }, [query]);
 
     if (loading) {
         return (
@@ -101,10 +83,11 @@ export function RunComparisonPage() {
 
                     <div className={`grid gap-4`} style={{ gridTemplateColumns: `repeat(${runs.length}, minmax(300px, 1fr))` }}>
                         {runs.map(run => (
-                            <div key={run.run_id} className="flex items-center gap-3 p-3 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                            <div key={runKey(run)} className="flex items-center gap-3 p-3 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
                                 <StatusBadge status={run.status} />
                                 <div className="min-w-0">
-                                    <h3 className="font-bold text-slate-900 dark:text-white truncate" title={run.run_id}>{run.run_id}</h3>
+                                    <h3 className="font-bold text-slate-900 dark:text-white truncate" title={run.run_id}><Link to={runPath(run.run_id, run.project)}>{run.run_id}</Link></h3>
+                                    <p className="text-xs text-slate-500">{run.project || 'Unassigned'}</p>
                                     <p className="text-xs text-slate-500">{formatDate(run.start_time, 'MMM d, HH:mm:ss')}</p>
                                 </div>
                             </div>
@@ -127,8 +110,8 @@ export function RunComparisonPage() {
                                     <tr>
                                         <th className="px-6 py-3 w-48 sticky left-0 bg-slate-50 dark:bg-slate-800 z-10 border-r border-slate-200 dark:border-slate-700">Metric</th>
                                         {runs.map((run, i) => (
-                                            <th key={run.run_id} className={`px-6 py-3 min-w-[200px] ${i < runs.length - 1 ? 'border-r border-slate-200 dark:border-slate-700' : ''}`}>
-                                                {run.run_id.slice(0, 8)}
+                                            <th key={runKey(run)} className={`px-6 py-3 min-w-[200px] ${i < runs.length - 1 ? 'border-r border-slate-200 dark:border-slate-700' : ''}`}>
+                                                {run.run_id.slice(0, 8)}<span className="block font-normal normal-case">{run.project || 'Unassigned'}</span>
                                             </th>
                                         ))}
                                     </tr>
@@ -137,7 +120,7 @@ export function RunComparisonPage() {
                                     <tr className="hover:bg-slate-50 dark:hover:bg-slate-800/50">
                                         <td className="px-6 py-3 font-medium text-slate-700 dark:text-slate-300 sticky left-0 bg-white dark:bg-slate-900 border-r border-slate-100 dark:border-slate-700">Duration</td>
                                         {runs.map((run, i) => (
-                                            <td key={run.run_id} className={`px-6 py-3 ${i < runs.length - 1 ? 'border-r border-slate-100 dark:border-slate-700' : ''} ${run.duration === minDuration ? 'text-emerald-600 font-bold' : 'text-slate-600'}`}>
+                                            <td key={runKey(run)} className={`px-6 py-3 ${i < runs.length - 1 ? 'border-r border-slate-100 dark:border-slate-700' : ''} ${run.duration === minDuration ? 'text-emerald-600 font-bold' : 'text-slate-600'}`}>
                                                 {run.duration?.toFixed(2)}s
                                                 {run.duration === minDuration && runs.length > 1 && <span className="ml-2 text-xs bg-emerald-100 dark:bg-emerald-900/30 text-emerald-600 px-1.5 py-0.5 rounded-full">Fastest</span>}
                                             </td>
@@ -146,7 +129,7 @@ export function RunComparisonPage() {
                                     <tr className="hover:bg-slate-50 dark:hover:bg-slate-800/50">
                                         <td className="px-6 py-3 font-medium text-slate-700 dark:text-slate-300 sticky left-0 bg-white dark:bg-slate-900 border-r border-slate-100 dark:border-slate-700">Step Count</td>
                                         {runs.map((run, i) => (
-                                            <td key={run.run_id} className={`px-6 py-3 text-slate-600 ${i < runs.length - 1 ? 'border-r border-slate-100 dark:border-slate-700' : ''}`}>
+                                            <td key={runKey(run)} className={`px-6 py-3 text-slate-600 ${i < runs.length - 1 ? 'border-r border-slate-100 dark:border-slate-700' : ''}`}>
                                                 {Object.keys(run.steps || {}).length}
                                             </td>
                                         ))}
@@ -167,8 +150,8 @@ export function RunComparisonPage() {
                                     <tr>
                                         <th className="px-6 py-3 w-48 sticky left-0 bg-slate-50 dark:bg-slate-800 z-10 border-r border-slate-200 dark:border-slate-700">Step Name</th>
                                         {runs.map((run, i) => (
-                                            <th key={run.run_id} className={`px-6 py-3 min-w-[200px] ${i < runs.length - 1 ? 'border-r border-slate-200 dark:border-slate-700' : ''}`}>
-                                                {run.run_id.slice(0, 8)}
+                                            <th key={runKey(run)} className={`px-6 py-3 min-w-[200px] ${i < runs.length - 1 ? 'border-r border-slate-200 dark:border-slate-700' : ''}`}>
+                                                {run.run_id.slice(0, 8)}<span className="block font-normal normal-case">{run.project || 'Unassigned'}</span>
                                             </th>
                                         ))}
                                     </tr>
@@ -185,7 +168,7 @@ export function RunComparisonPage() {
                                                 {runs.map((run, i) => {
                                                     const step = run.steps?.[stepName];
                                                     return (
-                                                        <td key={run.run_id} className={`px-6 py-3 ${i < runs.length - 1 ? 'border-r border-slate-100 dark:border-slate-700' : ''}`}>
+                                                        <td key={runKey(run)} className={`px-6 py-3 ${i < runs.length - 1 ? 'border-r border-slate-100 dark:border-slate-700' : ''}`}>
                                                             {step ? (
                                                                 <div className="flex items-center justify-between gap-4">
                                                                     <StatusBadge status={step.success ? 'completed' : step.error ? 'failed' : 'pending'} size="sm" />

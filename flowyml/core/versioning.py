@@ -368,6 +368,15 @@ class VersionedPipeline:
         """Run the pipeline."""
         return self.pipeline.run(*args, **kwargs)
 
+    @property
+    def _source_module(self) -> str | None:
+        """Entrypoint used by remote workers to rebuild the underlying pipeline."""
+        return getattr(self.pipeline, "_source_module", None)
+
+    @_source_module.setter
+    def _source_module(self, value: str) -> None:
+        self.pipeline._source_module = value
+
     def __getattr__(self, name):
         """Delegate to underlying pipeline."""
         return getattr(self.pipeline, name)

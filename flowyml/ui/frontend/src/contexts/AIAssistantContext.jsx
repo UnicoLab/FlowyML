@@ -58,6 +58,7 @@ export function AIAssistantProvider({ children }) {
     const [contextEnabled, setContextEnabled] = useState(true); // User toggle for context sharing
 
     const engineRef = useRef(null);
+    const initializing = useRef(false);
     const abortControllerRef = useRef(null);
 
     // Check WebGPU support on mount
@@ -80,20 +81,16 @@ export function AIAssistantProvider({ children }) {
 
     // Initialize WebLLM engine
     const initEngine = useCallback(async () => {
-        if (engineRef.current || !isWebGPUSupported) return;
+        if (engineRef.current || initializing.current || !isWebGPUSupported) return;
 
+        initializing.current = true;
         setIsModelLoading(true);
         setError(null);
         setLoadStatus('Initializing...');
 
         try {
-            // Loaded on demand: the WebLLM runtime is by far the largest
-            // dependency in the app, and only matters once a user actually
-            // starts the in-browser assistant. Importing it statically put the
-            // whole runtime in the initial bundle for every page load.
-            const webllm = await import('@mlc-ai/web-llm');
-
-            const engine = await webllm.CreateMLCEngine(MODEL_ID, {
+            const { CreateMLCEngine } = await import('@mlc-ai/web-llm');
+            const engine = await CreateMLCEngine(MODEL_ID, {
                 initProgressCallback: (progress) => {
                     setLoadProgress(Math.round(progress.progress * 100));
                     setLoadStatus(progress.text || 'Loading model...');
@@ -102,7 +99,6 @@ export function AIAssistantProvider({ children }) {
 
             engineRef.current = engine;
             setLoadStatus('Model ready!');
-            setIsModelLoading(false);
 
             // Add welcome message
             setMessages([{
@@ -121,6 +117,8 @@ What would you like help with today?`
         } catch (e) {
             console.error('Failed to initialize WebLLM:', e);
             setError(e.message || 'Failed to load AI model');
+        } finally {
+            initializing.current = false;
             setIsModelLoading(false);
         }
     }, [isWebGPUSupported]);

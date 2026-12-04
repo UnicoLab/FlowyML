@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { fetchApi } from '../../../utils/api';
-import { useParams, Link } from 'react-router-dom';
+import { fetchProjectData, scopedPath } from '../../../utils/projectData';
+import { useParams, useSearchParams, Link } from 'react-router-dom';
+import { runPath } from '../../../utils/runPath';
 import { Activity, ChevronRight, FlaskConical, TrendingUp, Calendar, BarChart3 } from 'lucide-react';
 import { Card } from '../../../components/ui/Card';
 import { Badge } from '../../../components/ui/Badge';
@@ -10,21 +11,21 @@ import { motion } from 'framer-motion';
 
 export function ExperimentDetails() {
     const { experimentId } = useParams();
+    const [params] = useSearchParams();
+    const project = params.get('project');
     const [experiment, setExperiment] = useState(null);
     const [loading, setLoading] = useState(true);
 
     useEffect(() => {
-        fetchApi(`/api/experiments/${experimentId}`)
-            .then(res => res.json())
-            .then(data => {
-                setExperiment(data);
-                setLoading(false);
-            })
-            .catch(err => {
-                console.error(err);
-                setLoading(false);
-            });
-    }, [experimentId]);
+        const controller = new AbortController();
+        setLoading(true);
+        setExperiment(null);
+        fetchProjectData(scopedPath(`/api/experiments/${encodeURIComponent(experimentId)}`, project), controller.signal)
+            .then(data => { if (!controller.signal.aborted) setExperiment(data); })
+            .catch(() => {})
+            .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+        return () => controller.abort();
+    }, [experimentId, project]);
 
     if (loading) {
         return (
@@ -172,7 +173,7 @@ export function ExperimentDetails() {
                                                 </div>
                                             </td>
                                             <td className="px-6 py-4 text-right">
-                                                <Link to={`/runs/${run.run_id}`}>
+                                                <Link to={runPath(run.run_id, run.project)}>
                                                     <Button
                                                         variant="ghost"
                                                         size="sm"

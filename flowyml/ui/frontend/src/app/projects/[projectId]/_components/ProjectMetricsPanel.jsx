@@ -27,7 +27,7 @@ export function ProjectMetricsPanel({ projectId }) {
         const fetchMetrics = async () => {
             setLoading(true);
             try {
-                const resp = await fetchApi(`/api/projects/${projectId}/metrics?limit=500`);
+                const resp = await fetchApi(`/api/projects/${encodeURIComponent(projectId)}/metrics?limit=500`);
                 const data = await resp.json();
                 setMetrics(Array.isArray(data?.metrics) ? data.metrics : []);
             } catch (err) {

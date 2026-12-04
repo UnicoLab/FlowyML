@@ -1,0 +1,286 @@
+{
+  "activationEvents": [
+    "onLanguage:python"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "description": "Notebook text can be opened in Restricted Mode. Python analysis and execution require a trusted workspace.",
+      "supported": "limited"
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "categories": [
+    "Notebooks",
+    "Visualization",
+    "Debuggers"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "category": "FlowyML",
+        "command": "flowyml.showLiveGraph",
+        "icon": "$(type-hierarchy)",
+        "title": "Show Live Graph"
+      },
+      {
+        "category": "FlowyML",
+        "command": "flowyml.openNotebook",
+        "icon": "$(notebook)",
+        "title": "Open as FlowyML Notebook"
+      },
+      {
+        "category": "FlowyML",
+        "command": "flowyml.newNotebook",
+        "icon": "$(new-file)",
+        "title": "New Notebook"
+      },
+      {
+        "category": "FlowyML",
+        "command": "flowyml.showDag",
+        "icon": "$(type-hierarchy)",
+        "title": "Show Pipeline DAG"
+      },
+      {
+        "category": "FlowyML",
+        "command": "flowyml.runPipeline",
+        "icon": "$(play)",
+        "title": "Run Pipeline Locally"
+      },
+      {
+        "category": "FlowyML",
+        "command": "flowyml.debugPipeline",
+        "icon": "$(debug-alt)",
+        "title": "Debug Pipeline Locally"
+      },
+      {
+        "category": "FlowyML",
+        "command": "flowyml.refresh",
+        "icon": "$(refresh)",
+        "title": "Refresh Explorer"
+      },
+      {
+        "category": "FlowyML",
+        "command": "flowyml.runReactive",
+        "icon": "$(run-all)",
+        "title": "Run Cell and Dependents"
+      },
+      {
+        "category": "FlowyML",
+        "command": "flowyml.restartKernel",
+        "icon": "$(debug-restart)",
+        "title": "Restart Notebook Kernel"
+      },
+      {
+        "category": "FlowyML",
+        "command": "flowyml.showNotebookDag",
+        "icon": "$(type-hierarchy)",
+        "title": "Show Notebook DAG"
+      },
+      {
+        "category": "FlowyML",
+        "command": "flowyml.showRunOverview",
+        "icon": "$(dashboard)",
+        "title": "Show Run Overview"
+      },
+      {
+        "category": "FlowyML",
+        "command": "flowyml.inspectRun",
+        "icon": "$(list-tree)",
+        "title": "Open Run JSON"
+      },
+      {
+        "category": "FlowyML",
+        "command": "flowyml.followRunLogs",
+        "icon": "$(output)",
+        "title": "Follow Run Logs"
+      },
+      {
+        "category": "FlowyML",
+        "command": "flowyml.refreshRuns",
+        "icon": "$(refresh)",
+        "title": "Refresh Recent Runs"
+      }
+    ],
+    "configuration": {
+      "properties": {
+        "flowyml.autoShowGraph": {
+          "default": true,
+          "description": "Open a live graph beside FlowyML source files and notebooks. Declared assets and dependencies update as you edit.",
+          "scope": "resource",
+          "type": "boolean"
+        },
+        "flowyml.pythonPath": {
+          "default": "",
+          "description": "Python executable for this workspace folder. Defaults to the selected Python environment, then .venv, then Python on PATH.",
+          "scope": "resource",
+          "type": "string"
+        }
+      },
+      "title": "FlowyML"
+    },
+    "menus": {
+      "editor/title": [
+        {
+          "command": "flowyml.openNotebook",
+          "group": "navigation@5",
+          "when": "resourceExtname == .py && flowyml.activeNotebookSource"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "flowyml.openNotebook",
+          "group": "navigation@10",
+          "when": "resourceExtname == .py"
+        }
+      ],
+      "notebook/cell/title": [
+        {
+          "command": "flowyml.runReactive",
+          "group": "inline@4",
+          "when": "notebookType == flowyml.notebook && notebookCellType == code"
+        }
+      ],
+      "notebook/toolbar": [
+        {
+          "command": "flowyml.showNotebookDag",
+          "group": "navigation@8",
+          "when": "notebookType == flowyml.notebook"
+        },
+        {
+          "command": "flowyml.restartKernel",
+          "group": "navigation@9",
+          "when": "notebookType == flowyml.notebook"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "flowyml.showDag",
+          "group": "inline@0",
+          "when": "view == flowyml.explorer && viewItem == flowyml.pipeline"
+        },
+        {
+          "command": "flowyml.runPipeline",
+          "group": "inline@1",
+          "when": "view == flowyml.explorer && viewItem == flowyml.pipeline"
+        },
+        {
+          "command": "flowyml.debugPipeline",
+          "group": "inline@2",
+          "when": "view == flowyml.explorer && viewItem == flowyml.pipeline"
+        },
+        {
+          "command": "flowyml.followRunLogs",
+          "group": "inline@0",
+          "when": "view == flowyml.runs && viewItem == flowyml.run"
+        },
+        {
+          "command": "flowyml.inspectRun",
+          "group": "navigation",
+          "when": "view == flowyml.runs && viewItem == flowyml.run"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "flowyml.refresh",
+          "group": "navigation",
+          "when": "view == flowyml.explorer"
+        },
+        {
+          "command": "flowyml.refreshRuns",
+          "group": "navigation",
+          "when": "view == flowyml.runs"
+        }
+      ]
+    },
+    "notebooks": [
+      {
+        "displayName": "FlowyML Notebook",
+        "priority": "option",
+        "selector": [
+          {
+            "filenamePattern": "*.py"
+          }
+        ],
+        "type": "flowyml.notebook"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "python",
+        "path": "./snippets/python.json"
+      }
+    ],
+    "views": {
+      "flowyml": [
+        {
+          "id": "flowyml.explorer",
+          "name": "Workspace"
+        },
+        {
+          "id": "flowyml.runs",
+          "name": "Recent Runs",
+          "visibility": "collapsed"
+        }
+      ]
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "icon": "media/flowyml.svg",
+          "id": "flowyml",
+          "title": "FlowyML"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "contents": "Open a folder containing a FlowyML pipeline or a percent-format notebook.\n[New Notebook](command:flowyml.newNotebook)\n[Refresh Explorer](command:flowyml.refresh)",
+        "view": "flowyml.explorer"
+      },
+      {
+        "contents": "Recorded pipeline runs appear here.",
+        "view": "flowyml.runs"
+      }
+    ]
+  },
+  "description": "Edit and run FlowyML notebooks, explore pipelines, visualize their DAGs and debug local steps.",
+  "devDependencies": {
+    "@vscode/test-electron": "^2.5.2",
+    "@vscode/vsce": "4.1.1",
+    "playwright-core": "^1.65.2"
+  },
+  "displayName": "FlowyML Studio",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "extensionKind": [
+    "workspace"
+  ],
+  "homepage": "https://github.com/UnicoLab/FlowyML/tree/main/extensions/vscode",
+  "icon": "media/logo.png",
+  "keywords": [
+    "flowyml",
+    "pipelines",
+    "notebook",
+    "dag",
+    "python"
+  ],
+  "license": "Apache-2.0",
+  "main": "./src/extension.js",
+  "name": "flowyml-studio",
+  "publisher": "UnicoLab",
+  "repository": {
+    "directory": "extensions/vscode",
+    "type": "git",
+    "url": "https://github.com/UnicoLab/FlowyML.git"
+  },
+  "scripts": {
+    "package": "vsce package --no-dependencies --baseContentUrl https://github.com/UnicoLab/FlowyML/blob/main/extensions/vscode --baseImagesUrl https://raw.githubusercontent.com/UnicoLab/FlowyML/main/extensions/vscode --out dist/flowyml-studio.vsix",
+    "prepackage": "node -e \"require('node:fs').mkdirSync('dist', {recursive:true})\"",
+    "test": "node --test test/format.test.js test/run-model.test.js && node test/python-tests.js",
+    "test:host": "node test/launch-host.js"
+  },
+  "version": "2.2.0"
+}

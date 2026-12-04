@@ -236,7 +236,7 @@ class AzureMLBackendAdapter:
         )
 
         # -- 1. Create or verify the compute target -------------------------
-        compute_name = f"flowyml-{context.stack.name}"
+        compute_name = context.stack.spec.compute.target or f"flowyml-{context.stack.name}"
         compute_size = context.stack.spec.compute.size or "Standard_DS3_v2"
         min_instances = context.stack.spec.compute.min_instances
         max_instances = context.stack.spec.compute.max_instances
@@ -311,24 +311,59 @@ class AzureMLBackendAdapter:
 
         ml_client = self._get_client()
         env_config = _map_stack_to_environment(context.stack)
-        compute_name = f"flowyml-{context.stack.name}"
+        compute_name = context.stack.spec.compute.target or f"flowyml-{context.stack.name}"
         display_name = f"{context.pipeline_name}_{context.run_id[:8]}"
         env_name = env_config["name"]
         env_version = env_config.get("version", "latest")
 
+        from flowyml.core.pipeline import Pipeline, PipelineResult
+        from flowyml.stacks.azure import AzureMLOrchestrator
+
+        workspace = {
+            "subscription_id": self._subscription_id,
+            "resource_group": self._resource_group,
+            "workspace_name": self._workspace_name,
+        }
         try:
-            job = command(
-                display_name=display_name,
-                command=str(graph),
-                environment=f"{env_name}:{env_version}",
-                compute=compute_name,
+            if isinstance(graph, Pipeline):
+                orchestrator = AzureMLOrchestrator(
+                    **workspace,
+                    compute=compute_name,
+                    environment=f"azureml:{env_name}:{env_version}",
+                    code=context.config.get("code", "."),
+                    pipeline_module=context.config.get("pipeline_module"),
+                    datastore=context.config.get("datastore"),
+                    ml_client=ml_client,
+                )
+                submission = orchestrator.run_pipeline(
+                    graph,
+                    context.run_id,
+                    inputs=context.config.get("inputs"),
+                    context=context.config.get("context"),
+                    job_name=display_name,
+                )
+                run = PipelineResult(context.run_id, graph.name)
+                run.mark_submitted(submission.job_id)
+                record = graph._run_metadata(run)
+                return RunHandle(
+                    run_id=submission.job_id,
+                    backend_name=self.backend_name,
+                    status=RunStatus.PENDING,
+                    metadata={**submission.metadata, "dag": record["dag"], "steps": record["steps"]},
+                ).record_submission(context)
+            # SDK job entities already carry their own command and environment.
+            job = (
+                command(
+                    display_name=display_name,
+                    command=graph,
+                    environment=f"azureml:{env_name}:{env_version}",
+                    compute=compute_name,
+                )
+                if isinstance(graph, str)
+                else graph
             )
             submitted_job = ml_client.jobs.create_or_update(job)
-            logger.info(
-                "AzureML job submitted: name=%s, display_name=%s.",
-                submitted_job.name,
-                display_name,
-            )
+            logger.info("AzureML job submitted: name=%s, display_name=%s.", submitted_job.name, display_name)
         except Exception as exc:
             raise RuntimeError(
                 f"Failed to submit AzureML job '{display_name}': {exc}",
@@ -340,10 +375,14 @@ class AzureMLBackendAdapter:
             status=RunStatus.PENDING,
             metadata={
                 "display_name": display_name,
+                "subscription_id": self._subscription_id,
+                "resource_group": self._resource_group,
+                "workspace_name": self._workspace_name,
+                "dashboard_url": submitted_job.studio_url,
                 "compute": compute_name,
                 "environment": f"{env_name}:{env_version}",
             },
-        )
+        ).record_submission(context)
 
     def status(self, run_id: str) -> RunStatus:
         """Query the status of an AzureML job.
@@ -405,14 +444,21 @@ class AzureMLBackendAdapter:
         """
         _require_azure()
 
-        ml_client = self._get_client()
+        from flowyml.ui.backend.cloud_providers import AzureProvider
+        from flowyml.ui.backend.provider_errors import open_log_client
+        from flowyml.ui.backend.run_logs import job_log_messages
 
-        try:
-            ml_client.jobs.stream(run_id)
-        except Exception as exc:
-            raise RuntimeError(
-                f"Failed to stream logs for AzureML job '{run_id}': {exc}",
-            ) from exc
+        provider = AzureProvider()
+        provider.client = open_log_client(self._get_client, interval=2)
+        scope = {
+            "platform": "azure_ml",
+            "subscription_id": self._subscription_id,
+            "resource_group": self._resource_group,
+            "workspace_name": self._workspace_name,
+        }
+        for event in job_log_messages(provider, run_id, scope, interval=2):
+            if not event["is_finished"]:
+                yield event["message"]
 
     def cancel(self, run_id: str) -> None:
         """Cancel an Azure ML run.
@@ -429,7 +475,7 @@ class AzureMLBackendAdapter:
         ml_client = self._get_client()
 
         try:
-            ml_client.jobs.cancel(run_id)
+            ml_client.jobs.begin_cancel(run_id)
             logger.info("Cancellation requested for AzureML job '%s'.", run_id)
         except Exception as exc:
             raise RuntimeError(

@@ -57,7 +57,7 @@ result = handle_query("What is AI?")
 
 ```bash
 # Core (always available — no external deps)
-pip install flowyml
+pip install "flowyml[basic]"
 
 # With LangGraph/LangChain support
 pip install "flowyml[langgraph]"

@@ -1,0 +1,12 @@
+active_stack: local
+pipeline_module: training:create_pipeline
+stacks:
+  local:
+    orchestrator:
+      type: local
+    artifact_store:
+      type: local
+      path: .flowyml/artifacts
+    metadata_store:
+      type: sqlite
+      path: .flowyml/metadata.db

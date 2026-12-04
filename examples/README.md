@@ -7,7 +7,7 @@ Unless noted otherwise, every example runs with just the core install and no
 configuration:
 
 ```bash
-pip install flowyml
+pip install "flowyml[basic]"
 python examples/simple_pipeline.py
 ```
 

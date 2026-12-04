@@ -2,8 +2,17 @@
 
 import json
 import logging
+import time
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime
+from functools import cached_property
+from hashlib import blake2b
 from pathlib import Path
+from tempfile import gettempdir
+from uuid import uuid4
+
+from filelock import FileLock
 
 # Python 3.11+ has UTC, but Python 3.10 doesn't
 try:
@@ -14,16 +23,20 @@ except ImportError:
     UTC = timezone.utc
 
 from sqlalchemy import (
+    Boolean,
     Column,
     Float,
     ForeignKey,
+    Index,
     Integer,
     MetaData,
     String,
     Table,
     Text,
+    bindparam,
     create_engine,
     delete,
+    false,
     func,
     insert,
     inspect,
@@ -31,17 +44,62 @@ from sqlalchemy import (
     text,
     update,
 )
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.pool import NullPool, QueuePool
 
+from flowyml.core.execution_status import STOPPING_RUN_STATES, TERMINAL_RUN_STATES
 from flowyml.storage.metadata import MetadataStore
 
 logger = logging.getLogger(__name__)
 
 
+def _run_lock_key(operation: str, run_id: str) -> int:
+    digest = blake2b(f"flowyml:{operation}:{run_id}".encode(), digest_size=8).digest()
+    return int.from_bytes(digest, "big", signed=True)
+
+
+def upgrade_metric_summaries(conn) -> None:
+    """Distinguish run summaries from worker observations in an existing metrics table."""
+    if conn.dialect.name == "postgresql":
+        conn.exec_driver_sql("LOCK TABLE metrics IN ACCESS EXCLUSIVE MODE")
+    elif conn.dialect.name == "sqlite":
+        # Acquire a write transaction before inspecting the schema, including under Alembic.
+        conn.exec_driver_sql("UPDATE metrics SET step = step WHERE 1 = 0")
+    if "is_summary" not in {column["name"] for column in inspect(conn).get_columns("metrics")}:
+        conn.exec_driver_sql("ALTER TABLE metrics ADD COLUMN is_summary BOOLEAN DEFAULT FALSE")
+        conn.exec_driver_sql("CREATE INDEX ix_metrics_run_origin ON metrics (is_summary, run_id, id)")
+        conn.exec_driver_sql("UPDATE metrics SET is_summary = NULL")
+    elif not conn.execute(text("SELECT 1 FROM metrics WHERE is_summary IS NULL LIMIT 1")).first():
+        return
+    for run_id, metadata in conn.execute(text("SELECT run_id, metadata FROM runs WHERE metadata IS NOT NULL")):
+        try:
+            summary = {k: float(v) for k, v in json.loads(metadata).get("metrics", {}).items()}
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if not summary:
+            continue
+        # The old writer deleted all metrics and inserted its complete step-zero batch before
+        # any later observations. Incomplete or ambiguous batches stay available as history.
+        rows = conn.execute(
+            text(
+                "SELECT id, name, value, step FROM metrics WHERE run_id = :run AND is_summary IS NULL "
+                "ORDER BY id LIMIT :count",
+            ),
+            {"run": run_id, "count": len(summary)},
+        ).all()
+        if {row.name: row.value for row in rows if row.step == 0} == summary:
+            conn.execute(text("UPDATE metrics SET is_summary = TRUE WHERE id = :id"), [{"id": row.id} for row in rows])
+    conn.exec_driver_sql("UPDATE metrics SET is_summary = FALSE WHERE is_summary IS NULL")
+
+
+class RunProjectConflictError(ValueError):
+    """The run ID in this database already belongs to a different project."""
+
+
 class SQLMetadataStore(MetadataStore):
     """SQLAlchemy-based metadata storage supporting SQLite and PostgreSQL."""
 
-    def __init__(self, db_path: str = ".flowyml/metadata.db", db_url: str | None = None):
+    def __init__(self, db_path: str | Path = ".flowyml/metadata.db", db_url: str | URL | None = None):
         """Initialize SQL metadata store.
 
         Args:
@@ -49,42 +107,35 @@ class SQLMetadataStore(MetadataStore):
             db_url: Explicit database URL (takes precedence if provided)
                    (e.g., sqlite:///path/to/db, postgresql://user:pass@host/db)
         """
-        # Handle backward compatibility: if db_path looks like a URL, use it as db_url
-        if db_url:
-            self.db_url = db_url
-            # Store db_path for backward compatibility
-            if db_url.startswith("sqlite:///"):
-                self.db_path = Path(db_url[10:])  # Remove 'sqlite:///'
-            else:
-                self.db_path = None
-        elif db_path and ("://" in db_path or db_path.startswith("sqlite:")):
-            # db_path is actually a URL
-            self.db_url = db_path
-            if db_path.startswith("sqlite:///"):
-                self.db_path = Path(db_path[10:])
-            else:
-                self.db_path = None
+        location = str(db_path)
+        if db_url is not None or "://" in location or location.startswith("sqlite:"):
+            url = make_url(db_url if db_url is not None else location)
+            self.db_path = Path(url.database) if url.get_backend_name() == "sqlite" and url.database else None
         else:
-            # db_path is a file path
             self.db_path = Path(db_path)
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            # Ensure absolute path for SQLite URL
-            abs_path = self.db_path.resolve()
-            self.db_url = f"sqlite:///{abs_path}"
+            # A literal '?' in a filename must not become a URL query separator.
+            url = URL.create("sqlite", database=str(self.db_path.resolve()))
 
-        self._init_db()
+        self.db_url = url.render_as_string(hide_password=False)
+        self._init_db(url)
 
-    def _init_db(self) -> None:
+    def _init_db(self, url: URL) -> None:
         """Initialize database schema."""
         # Configure engine
         connect_args = {}
-        if self.db_url.startswith("sqlite"):
+        pool_options = {}
+        if url.get_backend_name() == "sqlite":
             connect_args = {"check_same_thread": False}
+            if url.database in (None, "", ":memory:", "file::memory:") or url.query.get("mode") == "memory":
+                # Retain the in-memory database while giving each transaction exclusive use
+                # of its connection. File databases can serve concurrent readers from a pool.
+                pool_options = {"poolclass": QueuePool, "pool_size": 1, "max_overflow": 0}
 
         self.engine = create_engine(
-            self.db_url,
+            url,
             connect_args=connect_args,
-            poolclass=StaticPool if self.db_url.startswith("sqlite") else None,
+            **pool_options,
         )
 
         self.metadata = MetaData()
@@ -102,6 +153,16 @@ class SQLMetadataStore(MetadataStore):
             Column("metadata", Text),
             Column("project", String),
             Column("created_at", String, server_default=func.current_timestamp()),
+        )
+
+        self.step_heartbeats = Table(
+            "step_heartbeats",
+            self.metadata,
+            Column("run_id", String, ForeignKey("runs.run_id", ondelete="CASCADE"), primary_key=True),
+            Column("step_name", String, primary_key=True),
+            Column("run_start", String, nullable=False),
+            Column("last_heartbeat", Float, nullable=False),
+            Column("metrics", Text),
         )
 
         self.artifacts = Table(
@@ -125,7 +186,9 @@ class SQLMetadataStore(MetadataStore):
             Column("name", String),
             Column("value", Float),
             Column("step", Integer),
-            Column("timestamp", String, server_default=func.current_timestamp()),
+            Column("timestamp", String, default=func.current_timestamp(), server_default=func.current_timestamp()),
+            Column("is_summary", Boolean, server_default=false()),
+            Index("ix_metrics_run_origin", "is_summary", "run_id", "id"),
         )
 
         self.model_metrics = Table(
@@ -140,6 +203,13 @@ class SQLMetadataStore(MetadataStore):
             Column("environment", String),
             Column("tags", Text),
             Column("created_at", String, server_default=func.current_timestamp()),
+        )
+
+        self.model_metric_observations = Table(
+            "model_metric_observations",
+            self.metadata,
+            Column("metric_id", Integer, ForeignKey("model_metrics.id", ondelete="CASCADE"), primary_key=True),
+            Column("observation_id", String, nullable=False),
         )
 
         self.parameters = Table(
@@ -258,6 +328,12 @@ class SQLMetadataStore(MetadataStore):
             Column("updated_at", String),
         )
 
+        from flowyml.storage.legacy_schema import needs_legacy_upgrade, schema_transaction, upgrade_legacy_tables
+
+        if needs_legacy_upgrade(inspect(self.engine)):
+            with schema_transaction(self.engine) as conn:
+                upgrade_legacy_tables(conn)
+
         # Create tables
         self.metadata.create_all(self.engine)
 
@@ -267,6 +343,19 @@ class SQLMetadataStore(MetadataStore):
     def _migrate_schema(self) -> None:
         """Add missing columns if needed."""
         inspector = inspect(self.engine)
+
+        missing_origin = "is_summary" not in {col["name"] for col in inspector.get_columns("metrics")}
+        with self.engine.connect() as conn:
+            # SQL-only migrations leave pre-upgrade rows unclassified for the next store opening.
+            pending_origin = (
+                missing_origin
+                or conn.execute(
+                    select(self.metrics.c.id).where(self.metrics.c.is_summary.is_(None)).limit(1),
+                ).first()
+            )
+        if pending_origin:
+            with self.engine.begin() as conn:
+                upgrade_metric_summaries(conn)
 
         # Check runs.project
         columns = [c["name"] for c in inspector.get_columns("runs")]
@@ -296,25 +385,224 @@ class SQLMetadataStore(MetadataStore):
                 conn.execute(text("ALTER TABLE traces ADD COLUMN project VARCHAR"))
                 conn.commit()
 
-    def save_run(self, run_id: str, metadata: dict) -> None:
-        """Save run metadata."""
+    def _run_for_update(self, conn, run_id, *columns):
+        """Serialize short run writes, including the first insert for a new ID."""
+        if conn.dialect.name == "sqlite":
+            conn.exec_driver_sql("UPDATE runs SET status = status WHERE 1 = 0")
+        elif conn.dialect.name == "postgresql":
+            # Separate project schemas on the same server can hold independent copies of one ID.
+            conn.execute(
+                text("SELECT pg_advisory_xact_lock(:key # 'runs'::regclass::oid::bigint)"),
+                {"key": _run_lock_key("write", run_id)},
+            )
+        return conn.execute(
+            select(self.runs.c.status, self.runs.c.start_time, *columns)
+            .where(self.runs.c.run_id == run_id)
+            .with_for_update(),
+        ).first()
+
+    def get_run_header(self, run_id: str) -> dict | None:
+        """Read the fields a worker needs to find its owning attempt."""
+        columns = self.runs.c
+        query = select(columns.run_id, columns.project, columns.status, columns.start_time).where(
+            columns.run_id == run_id,
+        )
         with self.engine.connect() as conn:
-            # Upsert run
-            stmt = select(self.runs).where(self.runs.c.run_id == run_id)
-            existing = conn.execute(stmt).fetchone()
+            row = conn.execute(query).mappings().first()
+            return dict(row) if row is not None else None
+
+    def get_run_status(
+        self,
+        run_id: str,
+        *,
+        start_time: str | None = None,
+        run_file_id: str | None = None,
+    ) -> str | None:
+        """Read control state only if the requested attempt still owns this ID."""
+        columns = [self.runs.c.status]
+        if run_file_id is not None:
+            columns.append(self.runs.c.metadata)
+        query = select(*columns).where(self.runs.c.run_id == run_id)
+        if start_time is not None:
+            query = query.where(self.runs.c.start_time == start_time)
+        with self.engine.connect() as conn:
+            row = conn.execute(query).first()
+            if row is None or run_file_id is not None and json.loads(row.metadata).get("run_file_id") != run_file_id:
+                return None
+            return row.status or "unknown"
+
+    @cached_property
+    def _assignment_locks(self):
+        # Assignment scans need a data connection from this store while the advisory lock is held.
+        return create_engine(self.engine.url, poolclass=NullPool)
+
+    @contextmanager
+    def run_dispatch(self, purpose, run_ids):
+        """Order concurrent project assignments and provider requests across server processes."""
+        keys = sorted({_run_lock_key(purpose, run_id) for run_id in run_ids})
+        if self.engine.dialect.name == "postgresql":
+            engine = self._assignment_locks if purpose == "project" else self.engine
+            with engine.begin() as conn:
+                for key in keys:
+                    if purpose == "project":
+                        if not conn.scalar(select(func.pg_try_advisory_xact_lock(key))):
+                            raise RunProjectConflictError(
+                                "A concurrent request is assigning this run. Retry the request.",
+                            )
+                    else:
+                        conn.execute(select(func.pg_advisory_xact_lock(key)))
+                yield conn
+        else:
+            directory = self.db_path.resolve().parent if self.db_path and self.db_path.is_file() else Path(gettempdir())
+            with ExitStack() as locks:
+                for key in keys:
+                    locks.enter_context(FileLock(directory / f".flowyml-{purpose}-{key}.lock"))
+                yield None
+
+    def request_stop(
+        self,
+        run_id: str,
+        *,
+        before_stop: Callable[[dict], None] | None = None,
+        validate_attempt: Callable[[dict], None] | None = None,
+    ) -> tuple[str, bool]:
+        """Mark an active run as stopping once its optional provider request succeeds."""
+        dispatch = self.run_dispatch("stop", (run_id,)) if before_stop else nullcontext(None)
+        with dispatch as reserved:
+            if before_stop:
+                with nullcontext(reserved) if reserved is not None else self.engine.connect() as reader:
+                    prior = reader.scalar(select(self.runs.c.metadata).where(self.runs.c.run_id == run_id))
+                if prior is None:
+                    raise KeyError(run_id)
+                record = json.loads(prior)
+                if validate_attempt:
+                    validate_attempt(record)
+                status = record.get("status") or "unknown"
+                if status.lower() in TERMINAL_RUN_STATES | STOPPING_RUN_STATES:
+                    return status, False
+                before_stop(record)
+            with nullcontext(reserved) if reserved is not None else self.engine.begin() as writer:
+                row = self._run_for_update(writer, run_id, self.runs.c.metadata)
+                if row is None:
+                    raise KeyError(run_id)
+                record = json.loads(row.metadata)
+                if validate_attempt:
+                    validate_attempt(record)
+                status = row.status or "unknown"
+                if status.lower() in TERMINAL_RUN_STATES | STOPPING_RUN_STATES:
+                    return status, False
+                record["status"] = "stopping"
+                writer.execute(
+                    update(self.runs)
+                    .where(self.runs.c.run_id == run_id)
+                    .values(
+                        status="stopping",
+                        metadata=json.dumps(record),
+                    ),
+                )
+                return "stopping", True
+
+    def check_run_project(self, run_id, project):
+        """Check an explicitly requested ID before dispatching an SDK job."""
+        from flowyml.storage.run_stores import run_project, store_project_name
+
+        row = self.get_run_header(run_id)
+        if row is not None:
+            location = store_project_name(self)
+            if run_project(row, location) != run_project({"project": project}, location):
+                raise RunProjectConflictError(
+                    f"Run {run_id!r} in this metadata store belongs to another project. Choose another run ID.",
+                )
+
+    def save_run(self, run_id: str, metadata: dict) -> None:
+        """Save run metadata, preserving project ownership for identified SDK executions."""
+        if metadata.get("run_file_id") and "project" in metadata:
+            from flowyml.storage.run_stores import run_project, store_project_name
+
+            location = store_project_name(self)
+            self.save_project_run(run_id, metadata, project=run_project(metadata, location), store_project=location)
+        else:
+            self._write_run(run_id, metadata)
+
+    def save_run_for_attempt(self, run_id: str, metadata: dict, *, matches=None, artifacts=()) -> bool:
+        """Commit progress and any discovered assets while this attempt owns the run ID."""
+        return self._write_run(run_id, metadata, match_attempt=True, matches=matches, artifacts=artifacts)
+
+    def save_project_run(self, run_id, metadata, *, project, store_project, match_attempt=False):
+        """Apply an API write only while the project owns this primary key."""
+        return self._write_run(
+            run_id,
+            metadata,
+            match_attempt=match_attempt,
+            project_guard=(project, store_project),
+        )
+
+    def _write_run(
+        self,
+        run_id: str,
+        metadata: dict,
+        *,
+        match_attempt: bool = False,
+        matches=None,
+        artifacts=(),
+        project_guard=None,
+    ) -> bool:
+        with self.engine.connect() as conn:
+            token = metadata.get("run_file_id")
+            existing = self._run_for_update(conn, run_id, self.runs.c.metadata, self.runs.c.project)
+            previous = json.loads(existing.metadata) if existing else {}
+            start_time = metadata.get("start_time")
+            if project_guard is not None and existing:
+                project, store_project = project_guard
+                owner = existing.project if existing.project is not None else store_project
+                if (owner or "") != (project or ""):
+                    moved_worker = (
+                        match_attempt
+                        and token
+                        and start_time
+                        and (project or "") in previous.get("_previous_run_projects", ())
+                    )
+                    if not moved_worker:
+                        raise RunProjectConflictError(
+                            f"Run {run_id!r} in this metadata store belongs to another project",
+                        )
+            if match_attempt:
+                if existing is None:
+                    return False
+                current = matches(previous) if matches else existing.start_time == start_time
+                if not current or (token and token != previous.get("run_file_id")):
+                    return False
+            new_attempt = existing and (
+                (start_time and existing.start_time != start_time)
+                or (token and previous.get("run_file_id") and token != previous["run_file_id"])
+            )
+            if new_attempt:
+                conn.execute(delete(self.step_heartbeats).where(self.step_heartbeats.c.run_id == run_id))
 
             # Ensure run_id is included in metadata for consistency
             metadata_with_id = {**metadata, "run_id": run_id}
+            metadata_with_id.pop("_previous_run_projects", None)
+            if existing and not new_attempt and "_previous_run_projects" in previous:
+                metadata_with_id["project"] = existing.project
+                metadata_with_id["_previous_run_projects"] = previous["_previous_run_projects"]
+            status = metadata.get("status")
+            if (
+                existing
+                and not new_attempt
+                and (existing.status or "").lower() in STOPPING_RUN_STATES
+                and (status or "").lower() not in TERMINAL_RUN_STATES
+            ):
+                metadata_with_id["status"] = status = "stopping"
 
             values = {
                 "run_id": run_id,
                 "pipeline_name": metadata.get("pipeline_name"),
-                "status": metadata.get("status"),
-                "start_time": metadata.get("start_time"),
+                "status": status,
+                "start_time": start_time,
                 "end_time": metadata.get("end_time"),
                 "duration": metadata.get("duration"),
                 "metadata": json.dumps(metadata_with_id),
-                "project": metadata.get("project"),
+                "project": metadata_with_id.get("project"),
             }
 
             if existing:
@@ -336,19 +624,96 @@ class SQLMetadataStore(MetadataStore):
                         ],
                     )
 
-            # Save metrics
             if "metrics" in metadata:
-                conn.execute(delete(self.metrics).where(self.metrics.c.run_id == run_id))
-                if metadata["metrics"]:
-                    conn.execute(
-                        insert(self.metrics),
-                        [
-                            {"run_id": run_id, "name": k, "value": float(v), "step": 0}
-                            for k, v in metadata["metrics"].items()
-                        ],
-                    )
+                self._save_summary_metrics(conn, run_id, metadata["metrics"] or {})
 
+            for record in artifacts:
+                self._write_artifact(conn, record["artifact_id"], record)
             conn.commit()
+            return True
+
+    def record_step_heartbeat(
+        self,
+        run_id: str,
+        step_name: str,
+        metrics: dict | None,
+        run_start_time: str | None = None,
+        *,
+        run_file_id: str | None = None,
+    ) -> str | None:
+        """Save the latest sample for this attempt and return its worker instruction."""
+        table = self.step_heartbeats
+        with self.engine.begin() as conn:
+            columns = (self.runs.c.metadata,) if run_file_id is not None else ()
+            row = self._run_for_update(conn, run_id, *columns)
+            if row is None:
+                return None
+            if run_file_id is not None and json.loads(row.metadata).get("run_file_id") != run_file_id:
+                return "stop"
+            state = (row.status or "").lower()
+            if (
+                run_start_time is not None
+                and run_start_time != row.start_time
+                or state in STOPPING_RUN_STATES
+                or state in {"stopped", "cancelled", "canceled"}
+            ):
+                return "stop"
+            if state not in TERMINAL_RUN_STATES:
+                values = {"last_heartbeat": time.time(), "run_start": row.start_time or ""}
+                if metrics is not None:
+                    values["metrics"] = json.dumps(metrics)
+                saved = conn.execute(
+                    update(table).where(table.c.run_id == run_id, table.c.step_name == step_name).values(**values),
+                )
+                if not saved.rowcount:
+                    conn.execute(insert(table).values(run_id=run_id, step_name=step_name, **values))
+        return "continue"
+
+    def get_step_heartbeats(self, run_id: str, start_time: str | None) -> dict:
+        table = self.step_heartbeats
+        query = select(table).where(table.c.run_id == run_id, table.c.run_start == (start_time or ""))
+        with self.engine.connect() as conn:
+            return {
+                row.step_name: (row.last_heartbeat, json.loads(row.metrics) if row.metrics else {})
+                for row in conn.execute(query)
+            }
+
+    def _save_summary_metrics(self, conn, run_id, metrics) -> None:
+        """Replace only the run summary. Each worker observation has its own row."""
+        columns = self.metrics.c
+        desired = {name: float(value) for name, value in metrics.items() if value is not None}
+        saved = conn.execute(
+            select(columns.id, columns.name, columns.value).where(
+                columns.run_id == run_id,
+                columns.is_summary.is_(True),
+            ),
+        ).all()
+        removed = []
+        changed = []
+        for row in saved:
+            if row.name not in desired:
+                removed.append(row.id)
+                continue
+            value = desired.pop(row.name)
+            if row.value != value:
+                changed.append({"metric_id": row.id, "new_value": value})
+        if removed:
+            conn.execute(
+                delete(self.metrics).where(columns.id == bindparam("metric_id")),
+                [{"metric_id": i} for i in removed],
+            )
+        if changed:
+            conn.execute(
+                update(self.metrics)
+                .where(columns.id == bindparam("metric_id"))
+                .values(value=bindparam("new_value"), timestamp=func.current_timestamp()),
+                changed,
+            )
+        if desired:
+            conn.execute(
+                insert(self.metrics),
+                [{"run_id": run_id, "name": k, "value": v, "step": 0, "is_summary": True} for k, v in desired.items()],
+            )
 
     def load_run(self, run_id: str) -> dict | None:
         """Load run metadata."""
@@ -362,25 +727,56 @@ class SQLMetadataStore(MetadataStore):
                 return data
             return None
 
-    def update_run_project(self, run_id: str, project_name: str) -> None:
-        """Update the project for a run."""
-        with self.engine.connect() as conn:
-            # Update column
+    def update_run_project(
+        self,
+        run_id: str,
+        project_name: str,
+        *,
+        connection=None,
+        source_project=None,
+        store_project=None,
+        previous=None,
+    ) -> None:
+        """Reassign this attempt while retaining the identities used by active workers."""
+        with nullcontext(connection) if connection is not None else self.engine.begin() as conn:
+            row = self._run_for_update(conn, run_id, self.runs.c.project, self.runs.c.metadata)
+            if row is None:
+                raise KeyError(run_id)
+            record = json.loads(row.metadata)
+            owner = row.project if row.project is not None else store_project
+            if previous is not None and (
+                (owner or None) != source_project
+                or row.start_time != previous.get("start_time")
+                or record.get("run_file_id") != previous.get("run_file_id")
+            ):
+                raise RunProjectConflictError(f"Run {run_id!r} changed during project assignment")
+            if (owner or "") == project_name:
+                return
+            history = record.setdefault("_previous_run_projects", [])
+            if (owner or "") not in history:
+                history.append(owner or "")
+            record["project"] = project_name
             conn.execute(
-                update(self.runs).where(self.runs.c.run_id == run_id).values(project=project_name),
+                update(self.runs)
+                .where(self.runs.c.run_id == run_id)
+                .values(
+                    metadata=json.dumps(record),
+                    project=project_name,
+                ),
             )
 
-            # Update JSON blob
-            stmt = select(self.runs.c.metadata).where(self.runs.c.run_id == run_id)
-            row = conn.execute(stmt).fetchone()
-            if row:
-                metadata = json.loads(row[0])
-                metadata["project"] = project_name
-                conn.execute(
-                    update(self.runs).where(self.runs.c.run_id == run_id).values(metadata=json.dumps(metadata)),
-                )
+    def update_artifact_project(self, artifact_id: str, project_name: str) -> None:
+        """Assign an artifact to a project in both metadata representations."""
+        self._assign_project(self.artifacts, self.artifacts.c.artifact_id == artifact_id, project_name)
 
-            conn.commit()
+    def _assign_project(self, table, condition, project_name):
+        with self.engine.begin() as conn:
+            conn.execute(update(table).where(condition).values(project=project_name))
+            raw = conn.execute(select(table.c.metadata).where(condition)).scalar_one_or_none()
+            if raw is not None:
+                metadata = json.loads(raw)
+                metadata["project"] = project_name
+                conn.execute(update(table).where(condition).values(metadata=json.dumps(metadata)))
 
     def list_runs(self, limit: int | None = None) -> list[dict]:
         """List all runs."""
@@ -400,6 +796,20 @@ class SQLMetadataStore(MetadataStore):
                 runs.append(data)
             return runs
 
+    def iter_run_summaries(self):
+        """Read history columns without loading step source code or artifact metadata."""
+        columns = self.runs.c
+        query = select(
+            columns.run_id,
+            columns.pipeline_name,
+            columns.project,
+            columns.status,
+            func.coalesce(func.nullif(columns.start_time, ""), columns.created_at).label("start_time"),
+        )
+        with self.engine.connect() as conn:
+            for row in conn.execute(query).mappings():
+                yield dict(row)
+
     def list_pipelines(self, project: str = None) -> list[str]:
         """List all unique pipeline names."""
         with self.engine.connect() as conn:
@@ -412,28 +822,29 @@ class SQLMetadataStore(MetadataStore):
 
     def save_artifact(self, artifact_id: str, metadata: dict) -> None:
         """Save artifact metadata."""
-        with self.engine.connect() as conn:
-            stmt = select(self.artifacts).where(self.artifacts.c.artifact_id == artifact_id)
-            existing = conn.execute(stmt).fetchone()
+        with self.engine.begin() as conn:
+            self._write_artifact(conn, artifact_id, metadata)
 
-            values = {
-                "artifact_id": artifact_id,
-                "name": metadata.get("name"),
-                "type": metadata.get("type"),
-                "run_id": metadata.get("run_id"),
-                "path": metadata.get("path"),
-                "metadata": json.dumps(metadata),
-                "project": metadata.get("project"),
-            }
+    def _write_artifact(self, conn, artifact_id: str, metadata: dict) -> None:
+        stmt = select(self.artifacts).where(self.artifacts.c.artifact_id == artifact_id)
+        existing = conn.execute(stmt).fetchone()
 
-            if existing:
-                conn.execute(
-                    update(self.artifacts).where(self.artifacts.c.artifact_id == artifact_id).values(**values),
-                )
-            else:
-                conn.execute(insert(self.artifacts).values(**values))
+        values = {
+            "artifact_id": artifact_id,
+            "name": metadata.get("name"),
+            "type": metadata.get("type"),
+            "run_id": metadata.get("run_id"),
+            "path": metadata.get("path"),
+            "metadata": json.dumps(metadata),
+            "project": metadata.get("project"),
+        }
 
-            conn.commit()
+        if existing:
+            conn.execute(
+                update(self.artifacts).where(self.artifacts.c.artifact_id == artifact_id).values(**values),
+            )
+        else:
+            conn.execute(insert(self.artifacts).values(**values))
 
     def load_artifact(self, artifact_id: str) -> dict | None:
         """Load artifact metadata.
@@ -460,6 +871,27 @@ class SQLMetadataStore(MetadataStore):
         with self.engine.connect() as conn:
             conn.execute(delete(self.artifacts).where(self.artifacts.c.artifact_id == artifact_id))
             conn.commit()
+
+    def delete_artifact_revision(self, conn, asset, *, store_project):
+        """Check the selected payload and effective owner before deleting a dashboard copy."""
+        from flowyml.storage.run_stores import run_project
+
+        producer = self._run_for_update(conn, asset.get("run_id"), self.runs.c.project)
+        inherited = (
+            run_project(producer._mapping, store_project) if producer else asset.get("run_project", store_project)
+        )
+        c = self.artifacts.c
+        by_id = c.artifact_id == asset["artifact_id"]
+        row = conn.execute(select(c.run_id, c.project, c.path).where(by_id).with_for_update()).mappings().first()
+        if (
+            row is None
+            or row["run_id"] != asset.get("run_id")
+            or row["path"] != asset.get("path")
+            or run_project(row, inherited) != asset["project"]
+        ):
+            return False
+        conn.execute(delete(self.artifacts).where(by_id))
+        return True
 
     def list_assets(self, limit: int | None = None, **filters) -> list[dict]:
         """List assets with optional filters.
@@ -506,6 +938,45 @@ class SQLMetadataStore(MetadataStore):
                 runs.append(data)
             return runs
 
+    def save_worker_output(
+        self,
+        run_id,
+        *,
+        project,
+        store_project,
+        start_time=None,
+        run_file_id=None,
+        metric=None,
+        artifact=None,
+        require_existing=False,
+    ):
+        """Publish a worker output only while this transaction still owns its producer."""
+        from flowyml.storage.run_stores import run_project
+
+        with self.engine.begin() as conn:
+            columns = [self.runs.c.project]
+            if run_file_id is not None:
+                columns.append(self.runs.c.metadata)
+            row = self._run_for_update(conn, run_id, *columns)
+            if row is None or run_project(row._mapping, store_project) != project:
+                return False
+            if start_time is not None and row.start_time != start_time:
+                return False
+            if run_file_id is not None and json.loads(row.metadata).get("run_file_id") != run_file_id:
+                return False
+            if artifact is not None:
+                key, metadata = artifact
+                c = self.artifacts.c
+                previous = conn.execute(select(c.run_id, c.project).where(c.artifact_id == key)).mappings().first()
+                if require_existing and previous is None:
+                    return False
+                if previous is not None and (previous["run_id"] != run_id or run_project(previous, project) != project):
+                    return False
+                self._write_artifact(conn, key, metadata)
+            else:
+                conn.execute(insert(self.metrics).values(run_id=run_id, **metric))
+        return True
+
     def save_metric(self, run_id: str, name: str, value: float, step: int = 0) -> None:
         """Save a single metric value."""
         with self.engine.connect() as conn:
@@ -519,8 +990,8 @@ class SQLMetadataStore(MetadataStore):
             )
             conn.commit()
 
-    def get_metrics(self, run_id: str, name: str | None = None) -> list[dict]:
-        """Get metrics for a run."""
+    def get_metrics(self, run_id: str, name: str | None = None, *, include_summary: bool = True) -> list[dict]:
+        """Get metrics by step, with run summaries first among step-zero observations."""
         with self.engine.connect() as conn:
             stmt = select(
                 self.metrics.c.name,
@@ -532,7 +1003,9 @@ class SQLMetadataStore(MetadataStore):
             if name:
                 stmt = stmt.where(self.metrics.c.name == name)
 
-            stmt = stmt.order_by(self.metrics.c.step)
+            if not include_summary:
+                stmt = stmt.where(self.metrics.c.is_summary.is_(False))
+            stmt = stmt.order_by(self.metrics.c.step, self.metrics.c.is_summary.desc(), self.metrics.c.id)
             rows = conn.execute(stmt).fetchall()
 
             return [{"name": row[0], "value": row[1], "step": row[2], "timestamp": str(row[3])} for row in rows]
@@ -545,12 +1018,15 @@ class SQLMetadataStore(MetadataStore):
         run_id: str | None = None,
         environment: str | None = None,
         tags: dict | None = None,
+        *,
+        observation_id: str | None = None,
     ) -> None:
         """Log production model metrics."""
         if not metrics:
             return
 
-        with self.engine.connect() as conn:
+        observation_id = observation_id or uuid4().hex
+        with self.engine.begin() as conn:
             tags_json = json.dumps(tags or {})
 
             values_list = []
@@ -572,14 +1048,23 @@ class SQLMetadataStore(MetadataStore):
                     continue
 
             if values_list:
-                conn.execute(insert(self.model_metrics), values_list)
-                conn.commit()
+                stmt = insert(self.model_metrics)
+                if self.engine.dialect.insert_executemany_returning:
+                    ids = conn.execute(stmt.returning(self.model_metrics.c.id), values_list).scalars().all()
+                else:
+                    ids = [conn.execute(stmt, row).inserted_primary_key[0] for row in values_list]
+                conn.execute(
+                    insert(self.model_metric_observations),
+                    [{"metric_id": mid, "observation_id": observation_id} for mid in ids],
+                )
 
     def list_model_metrics(
         self,
         project: str | None = None,
         model_name: str | None = None,
-        limit: int = 100,
+        limit: int | None = 100,
+        *,
+        include_observation_id: bool = False,
     ) -> list[dict]:
         """List logged model metrics."""
         with self.engine.connect() as conn:
@@ -594,6 +1079,12 @@ class SQLMetadataStore(MetadataStore):
                 self.model_metrics.c.created_at,
             )
 
+            if include_observation_id:
+                observations = self.model_metric_observations
+                stmt = stmt.add_columns(observations.c.observation_id).outerjoin(
+                    observations,
+                    self.model_metrics.c.id == observations.c.metric_id,
+                )
             if project:
                 stmt = stmt.where(self.model_metrics.c.project == project)
             if model_name:
@@ -614,6 +1105,7 @@ class SQLMetadataStore(MetadataStore):
                         "environment": row[5],
                         "tags": json.loads(row[6]) if row[6] else {},
                         "created_at": str(row[7]),
+                        **({"observation_id": row[8]} if include_observation_id else {}),
                     },
                 )
             return results
@@ -624,6 +1116,7 @@ class SQLMetadataStore(MetadataStore):
         name: str,
         description: str = "",
         tags: dict = None,
+        project: str | None = None,
     ) -> None:
         """Save experiment metadata."""
         with self.engine.connect() as conn:
@@ -636,6 +1129,9 @@ class SQLMetadataStore(MetadataStore):
                 "description": description,
                 "tags": json.dumps(tags or {}),
             }
+
+            if project is not None:
+                values["project"] = project
 
             if existing:
                 conn.execute(
@@ -765,6 +1261,7 @@ class SQLMetadataStore(MetadataStore):
                 self.experiments.c.description,
                 self.experiments.c.tags,
                 self.experiments.c.created_at,
+                self.experiments.c.project,
             ).where(self.experiments.c.experiment_id == experiment_id)
 
             row = conn.execute(stmt).fetchone()
@@ -777,6 +1274,7 @@ class SQLMetadataStore(MetadataStore):
                 "description": row[2],
                 "tags": json.loads(row[3]),
                 "created_at": str(row[4]),
+                "project": row[5],
             }
 
     def save_trace_event(self, event: dict) -> None:

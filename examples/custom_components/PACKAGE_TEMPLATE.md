@@ -28,7 +28,7 @@ version = "0.1.0"
 description = "Custom flowyml components"
 authors = [{name = "Your Name", email = "you@example.com"}]
 dependencies = [
-    "flowyml>=0.1.0",
+    "flowyml[basic]>=0.1.0",
     # Your dependencies
 ]
 

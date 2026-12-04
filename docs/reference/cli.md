@@ -23,10 +23,18 @@ FlowyML provides a powerful CLI for managing stacks, components, and running pip
 ## Installation
 
 ```bash
-pip install flowyml
+python -m pip install flowyml
 ```
 
-The `flowyml` command will be available globally.
+All tiers provide `flowyml` and `python -m flowyml`. Plain `flowyml` includes Studio and tracking. Install `flowyml-light` for a standalone local runner, or a provider extra such as `flowyml[azure]` for remote execution.
+
+```bash
+flowyml inspect examples/light_training.py:job
+flowyml run examples/light_training.py:job --dry-run
+flowyml run examples/light_training.py:job --tui
+```
+
+Both commands accept a project pipeline name, a Python file, or an explicit `file.py:export` or `package.module:export`. For local jobs, `--inputs` and `--inputs-file` accept JSON inputs. Use `--cache-dir` to choose where cached artifacts are stored or `--no-cache` to rerun every step.
 
 ## Commands
 
@@ -69,54 +77,61 @@ Creates a `flowyml.yaml` file with default configuration including:
 
 ### `flowyml run`
 
-Run a pipeline with specified stack and configuration.
+Run a named pipeline. For `flowyml run train`, FlowyML looks for `pipelines/train.py`, `train.py`, or `pipelines/train_pipeline.py`. The module exports `create_pipeline()` or a `pipeline` object.
+
+| Option | Purpose |
+|--------|---------|
+| `--stack NAME` | Select a configured stack, a stack URI, or `local` |
+| `--env NAME` | Use an environment from the project configuration |
+| `--context KEY=VALUE`, `-c` | Pass a context parameter, repeatable |
+| `--dry-run` | Validate the execution plan |
+| `--follow`, `-f` | Follow remote output and sync the result before exiting |
+| `--timeout SECONDS` | Limit local monitoring after submission when using `--follow` |
+| `--retry N` | Configure the orchestrator's retry policy |
+| `--debug` | Enable debug mode |
 
 ```bash
-flowyml run PIPELINE_FILE [OPTIONS]
+flowyml run train --stack production --dry-run
+flowyml run train --stack azure-training --context dataset=sample --follow
 ```
 
-**Arguments:**
+### `flowyml runs`
 
-- `PIPELINE_FILE`: Path to pipeline Python file
+Find both local and remote executions by their full FlowyML run IDs. History commands read the recorded status from the default, project, and stack metadata stores. Enterprise audit records are included when available. Run `flowyml sync RUN_ID` to refresh a cloud run from its provider.
 
-**Options:**
-
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--stack` | `-s` | default stack | Stack to use (from flowyml.yaml) |
-| `--resources` | `-r` | `None` | Resource configuration to use |
-| `--config` | `-c` | `flowyml.yaml` | Path to flowyml.yaml |
-| `--context` | `-ctx` | — | Context variables (`key=value`), repeatable |
-| `--dry-run` | | `false` | Show what would be executed without running |
-| `--pipeline` | | — | Pipeline name (if script contains multiple) |
-| `--param` | | — | Override context parameters (`KEY=VALUE`) |
-
-**Examples:**
 ```bash
-# Run with default (local) stack
-flowyml run pipeline.py
+flowyml runs list --project research --pipeline train --status failed --limit 5
+flowyml runs list --format json
+flowyml runs inspect RUN_ID
+flowyml runs stop RUN_ID
+flowyml runs export RUN_ID --format json -o run.json
+flowyml runs inspect nightly --project research
+flowyml runs export nightly --project research --format json -o run.json
+```
 
-# Run on production stack
-flowyml run pipeline.py --stack production
+Inspection and export include step outcomes, metric observations, and artifact references. When an audit also exists, the document retains its audit fields and includes the runtime record under `execution`. Both commands accept `--format json` or `--format yaml`.
 
-# Run with GPU resources
-flowyml run pipeline.py --stack production --resources gpu_training
+`runs stop` uses the full FlowyML run ID and the metadata store that owns it. A local Python worker checks that store even when the dashboard is offline. For cloud jobs, the command prints `stopping` when the provider accepts the request. Use `flowyml sync RUN_ID --wait` to see the final outcome.
 
-# Pass context variables
-flowyml run pipeline.py --context data_path=gs://bucket/data.csv --context model_id=123
+### `flowyml experiment`
 
-# Dry run to see configuration
-flowyml run pipeline.py --stack production --dry-run
+List experiments from the local metadata stores or compare recorded metrics, parameters and durations. For comparisons across projects, supply one `--project` per run ID in the same order.
 
-# Custom config file
-flowyml run pipeline.py --config custom.yaml --stack staging
+```bash
+flowyml experiment list --project research --pipeline train
+flowyml experiment compare baseline candidate --project research
+flowyml experiment compare nightly nightly --project research --project production
+```
 
-# Combined example
-flowyml run train.py \
-  --stack production \
-  --resources gpu_large \
-  --context data_path=gs://prod/train.csv \
-  --context epochs=100
+### `flowyml db`
+
+Apply the bundled migrations to the project's metadata database. The default path is `.flowyml/metadata.db`. Set `FLOWYML_DATABASE_URL` to target a specific SQLite or PostgreSQL database.
+
+```bash
+flowyml db history
+flowyml db migrate --sql > migration.sql
+flowyml db migrate
+flowyml db current
 ```
 
 ---
@@ -1057,7 +1072,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install flowyml[gcp]
+          pip install "flowyml[gcp]"
 
       - name: Run pipeline
         env:
@@ -1080,7 +1095,7 @@ jobs:
 pip show flowyml
 
 # Reinstall
-pip install --force-reinstall flowyml
+pip install --force-reinstall "flowyml[basic]"
 ```
 
 ### Configuration Not Found
