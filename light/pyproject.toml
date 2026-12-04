@@ -4,14 +4,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "flowyml-light"
-version = "2.2.1"
+version = "2.3.0"
 description = "Local artifact pipelines with the shared FlowyML command"
 readme = "README.md"
 requires-python = ">=3.10,<4.0"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{name = "FlowyML Team", email = "support@unicolab.ai"}]
-dependencies = ["flowyml-runtime>=2.2.1"]
+dependencies = ["flowyml-runtime>=2.3.0"]
 
 [project.optional-dependencies]
 tui = ["textual>=8.1.1"]

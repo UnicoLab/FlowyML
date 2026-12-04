@@ -3,7 +3,7 @@
 from importlib import import_module
 from importlib.util import find_spec
 
-__version__ = "2.2.1"
+__version__ = "2.3.0"
 __author__ = "flowyml Team"
 
 # This namespace declaration also lets static API tools discover the SDK in another source root.

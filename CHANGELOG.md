@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.3.0 (2026-12-04)
+
+### Features
+
+- **platform**: Ship remote run sync, Light pipelines and interactive VS Code Studio
+  ([`4c65a57`](https://github.com/UnicoLab/FlowyML/commit/4c65a57f0e73997e5724234e9e47de1e641a2da8))
+
+
 ## v2.2.1 (2026-08-27)
 
 ### Bug Fixes
