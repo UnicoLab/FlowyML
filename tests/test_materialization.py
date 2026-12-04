@@ -359,7 +359,7 @@ class TestPipelineMaterialization(BaseTestCase):
         app.include_router(assets.router, prefix="/assets")
         backend = self.stack.metadata_store
         frame = pd.DataFrame({"x": [1, 2]})
-        with patch.object(assets, "get_store", return_value=backend), patch.object(
+        with patch.object(assets.dependencies, "get_store", return_value=backend), patch.object(
             assets,
             "_iter_metadata_stores",
             return_value=[(None, backend)],
