@@ -721,6 +721,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#build-the-dag-automatically" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Build the DAG automatically
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#inspect-and-debug" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5031,6 +5042,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#build-the-dag-automatically" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Build the DAG automatically
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#inspect-and-debug" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5211,13 +5233,37 @@
 </span><span id="__span-0-23"><a id="__codelineno-0-23" name="__codelineno-0-23" href="#__codelineno-0-23"></a>    <span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">summary</span><span class="p">())</span>
 </span></code></pre></div>
 <p><code>extract_amounts</code> and <code>add_amounts</code> can be called, unit tested, and debugged directly. An artifact names a value in memory. Its optional Python class is checked at the boundary. The mapping <code>{"values": amounts}</code> tells the runner which artifact supplies the function's <code>values</code> argument.</p>
-<p>For shorter jobs, decorate a function with <code>@step</code>. Its required parameter names become input artifact names, and the function name becomes its output name. For multiple outputs, declare a sequence of names and return a matching tuple, list, or dictionary. Pass <code>outputs=[]</code> for a step that just performs an action.</p>
+<p>For shorter jobs, decorate a function with <code>@step</code>. Its required parameter names connect to artifacts or pipeline context, and the function name becomes its output name. For multiple outputs, declare a sequence of names and return a matching tuple, list, or dictionary. Pass <code>outputs=[]</code> for a step that just performs an action.</p>
+<h2 id="build-the-dag-automatically">Build the DAG automatically</h2>
+<p>Define the steps in any order and construct the pipeline after their declarations. Leaving out the step list enables discovery. FlowyML wires matching artifact names, checks the connections and determines the execution order. Save this example as <code>scores.py</code>.</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">flowyml.light</span><span class="w"> </span><span class="kn">import</span> <span class="n">Context</span><span class="p">,</span> <span class="n">Pipeline</span><span class="p">,</span> <span class="n">current_context</span><span class="p">,</span> <span class="n">step</span>
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>
+</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="nd">@step</span><span class="p">(</span><span class="n">cache</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="k">def</span><span class="w"> </span><span class="nf">score</span><span class="p">(</span><span class="n">samples</span><span class="p">,</span> <span class="n">scale</span><span class="p">):</span>
+</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>    <span class="k">return</span> <span class="p">{</span><span class="s2">&quot;score&quot;</span><span class="p">:</span> <span class="nb">sum</span><span class="p">(</span><span class="n">samples</span><span class="p">)</span> <span class="o">*</span> <span class="n">scale</span><span class="p">,</span> <span class="s2">&quot;dataset&quot;</span><span class="p">:</span> <span class="n">current_context</span><span class="p">()</span><span class="o">.</span><span class="n">dataset</span><span class="p">}</span>
+</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>
+</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>
+</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="nd">@step</span>
+</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="k">def</span><span class="w"> </span><span class="nf">samples</span><span class="p">():</span>
+</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>    <span class="k">return</span> <span class="p">[</span><span class="mi">2</span><span class="p">,</span> <span class="mi">3</span><span class="p">]</span>
+</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>
+</span><span id="__span-1-13"><a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>
+</span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a><span class="n">job</span> <span class="o">=</span> <span class="n">Pipeline</span><span class="p">(</span><span class="s2">&quot;scores&quot;</span><span class="p">,</span> <span class="n">context</span><span class="o">=</span><span class="n">Context</span><span class="p">(</span><span class="n">scale</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span> <span class="n">dataset</span><span class="o">=</span><span class="s2">&quot;train&quot;</span><span class="p">))</span>
+</span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a>
+</span><span id="__span-1-16"><a id="__codelineno-1-16" name="__codelineno-1-16" href="#__codelineno-1-16"></a><span class="k">if</span> <span class="vm">__name__</span> <span class="o">==</span> <span class="s2">&quot;__main__&quot;</span><span class="p">:</span>
+</span><span id="__span-1-17"><a id="__codelineno-1-17" name="__codelineno-1-17" href="#__codelineno-1-17"></a>    <span class="k">assert</span> <span class="n">job</span><span class="o">.</span><span class="n">build</span><span class="p">()</span><span class="o">.</span><span class="n">get_dependencies</span><span class="p">(</span><span class="s2">&quot;score&quot;</span><span class="p">)</span> <span class="o">==</span> <span class="p">{</span><span class="s2">&quot;samples&quot;</span><span class="p">}</span>
+</span><span id="__span-1-18"><a id="__codelineno-1-18" name="__codelineno-1-18" href="#__codelineno-1-18"></a>    <span class="k">assert</span> <span class="n">job</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">context</span><span class="o">=</span><span class="p">{</span><span class="s2">&quot;scale&quot;</span><span class="p">:</span> <span class="mi">3</span><span class="p">})[</span><span class="s2">&quot;score&quot;</span><span class="p">][</span><span class="s2">&quot;score&quot;</span><span class="p">]</span> <span class="o">==</span> <span class="mi">15</span>
+</span></code></pre></div>
+<p><code>Pipeline.discover("scores", context=...)</code> and <code>auto_discover=True</code> make discovery explicit. In a module or factory, discovery finds visible decorated steps, including directly imported steps. To select a family across modules, decorate its members with <code>@step(pipeline="scores")</code> and import those modules before discovery. Use <code>register=False</code> for helpers that should only run in explicit pipelines.</p>
+<p>Parameters such as <code>scale</code> come from context when there is no matching artifact. Declared pipeline inputs and step outputs take precedence over a context key of the same name. Nested helpers, conditions and event callbacks can read the active configuration via <code>current_context()</code>. Each invocation starts with its own parameter mapping and restores the enclosing run's context on return. Cache keys include run configuration, so a change used inside a helper also invalidates cached results.</p>
+<p>Run <code>flowyml inspect scores.py:job</code> to see the connections and context parameter names. Use <code>flowyml run scores.py:job --tui -c dataset=validation</code> to override a setting in the terminal inspector. CLI overrides are strings. Pass Python values directly to <code>job.run(context=...)</code> for typed overrides.</p>
 <h2 id="inspect-and-debug">Inspect and debug</h2>
 <p>Call <code>print(job.describe())</code> to see the execution order and the named connections. Constructing the graph checks for missing producers, duplicate outputs, incompatible declared types, and cycles before any function runs. A failed function raises its original exception with its Python traceback. On Python 3.11 and later, the exception also includes the pipeline and step names. On Python 3.10 the runner logs that context.</p>
 <p>For a step that can recover from a temporary error, set <code>retry=2</code> to allow two additional attempts with exponential backoff. The run summary reports elapsed time, retries, and cache hits for each completed step.</p>
 <h3 id="run-in-the-terminal-inspector">Run in the terminal inspector</h3>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>flowyml<span class="w"> </span>inspect<span class="w"> </span>job.py:job
-</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>flowyml<span class="w"> </span>run<span class="w"> </span>job.py:job<span class="w"> </span>--tui<span class="w"> </span>--inputs<span class="w"> </span><span class="s1">&#39;{&quot;orders&quot;:[{&quot;amount&quot;:12},{&quot;amount&quot;:8}]}&#39;</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>flowyml<span class="w"> </span>inspect<span class="w"> </span>job.py:job
+</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>flowyml<span class="w"> </span>run<span class="w"> </span>job.py:job<span class="w"> </span>--tui<span class="w"> </span>--inputs<span class="w"> </span><span class="s1">&#39;{&quot;orders&quot;:[{&quot;amount&quot;:12},{&quot;amount&quot;:8}]}&#39;</span>
 </span></code></pre></div>
 <p>Select a step with the arrow keys to inspect its ports, artifact kinds, Python types, retries, duration, and source location. The inspector shows live user output and tracebacks. After the run, it shows artifact previews, including numeric metrics. Press <strong>R</strong> to rerun or <strong>Q</strong> to close. In Python, use <code>job.run(inputs, tui=True)</code>. The standard-library display and redirected terminals use a streaming text view. Pass <code>--inputs-file inputs.json</code> for larger inputs and <code>--no-cache</code> to debug every step.</p>
 <p>The checkout also includes a working training example with dataset, model, and metrics artifacts. Run <code>flowyml run examples/light_training.py:job --tui</code> from the repository root.</p>
@@ -5259,15 +5305,15 @@
 </table>
 <h2 id="cache-a-pure-step">Cache a pure step</h2>
 <p>Set <code>cache=True</code> on a step to reuse its results across Python invocations. Entries go in <code>.flowyml-light/cache</code> by default. Choose a directory with <code>job.run(inputs, cache_dir="my-cache")</code>, or pass <code>cache_dir=None</code> to execute every step when debugging.</p>
-<p>Cache keys include the function code, arguments, defaults, and supported closure values. Pass changing configuration or external data as inputs. For file reads and other operations that depend on outside state, leave caching disabled. The disk cache supports JSON values including nested lists and dictionaries with string keys. For a custom model or dataset, pass <code>encode=</code> and <code>decode=</code> functions to its artifact declaration to convert between the Python object and a JSON value. Other objects pass through in memory. Jobs with caching disabled create no FlowyML files, databases, or background services.</p>
+<p>Cache keys include the function code, arguments, run context, defaults, and supported closure values. Pass changing configuration or external data as inputs. For file reads and other operations that depend on outside state, leave caching disabled. The disk cache supports JSON values including nested lists and dictionaries with string keys. For a custom model or dataset, pass <code>encode=</code> and <code>decode=</code> functions to its artifact declaration to convert between the Python object and a JSON value. Other objects pass through in memory. Jobs with caching disabled create no FlowyML files, databases, or background services.</p>
 <h2 id="use-the-same-job-with-the-sdk">Use the same job with the SDK</h2>
 <p>Install <code>flowyml</code> to add tracking, artifact storage, and the dashboard. The SDK includes the matching light runtime, so the existing <code>python job.py</code> entry point keeps its local behavior. To run the same graph with SDK services, use its declarations directly.</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">flowyml</span><span class="w"> </span><span class="kn">import</span> <span class="n">Pipeline</span>
-</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">job</span><span class="w"> </span><span class="kn">import</span> <span class="n">job</span><span class="p">,</span> <span class="n">orders</span>
-</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>
-</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="n">tracked_job</span> <span class="o">=</span> <span class="n">Pipeline</span><span class="o">.</span><span class="n">from_light</span><span class="p">(</span><span class="n">job</span><span class="p">)</span>
-</span><span id="__span-2-5"><a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="n">result</span> <span class="o">=</span> <span class="n">tracked_job</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">inputs</span><span class="o">=</span><span class="p">{</span><span class="n">orders</span><span class="p">:</span> <span class="p">[{</span><span class="s2">&quot;amount&quot;</span><span class="p">:</span> <span class="mi">12</span><span class="p">},</span> <span class="p">{</span><span class="s2">&quot;amount&quot;</span><span class="p">:</span> <span class="mi">8</span><span class="p">}]},</span> <span class="n">auto_start_ui</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
-</span><span id="__span-2-6"><a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">outputs</span><span class="p">[</span><span class="s2">&quot;orders/total&quot;</span><span class="p">])</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">flowyml</span><span class="w"> </span><span class="kn">import</span> <span class="n">Pipeline</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">job</span><span class="w"> </span><span class="kn">import</span> <span class="n">job</span><span class="p">,</span> <span class="n">orders</span>
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>
+</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="n">tracked_job</span> <span class="o">=</span> <span class="n">Pipeline</span><span class="o">.</span><span class="n">from_light</span><span class="p">(</span><span class="n">job</span><span class="p">)</span>
+</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="n">result</span> <span class="o">=</span> <span class="n">tracked_job</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">inputs</span><span class="o">=</span><span class="p">{</span><span class="n">orders</span><span class="p">:</span> <span class="p">[{</span><span class="s2">&quot;amount&quot;</span><span class="p">:</span> <span class="mi">12</span><span class="p">},</span> <span class="p">{</span><span class="s2">&quot;amount&quot;</span><span class="p">:</span> <span class="mi">8</span><span class="p">}]},</span> <span class="n">auto_start_ui</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+</span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a><span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">outputs</span><span class="p">[</span><span class="s2">&quot;orders/total&quot;</span><span class="p">])</span>
 </span></code></pre></div>
 <p>From a source checkout, <code>poetry install --only main</code> installs the matching SDK. With pip, use <code>python -m pip install ./runtime .</code>. For released versions, choose framework or provider extras such as <code>python -m pip install "flowyml[pytorch]"</code> or <code>python -m pip install "flowyml[tensorflow,azure]"</code>. The broad install is <code>python -m pip install "flowyml[all]"</code>.</p>
 
