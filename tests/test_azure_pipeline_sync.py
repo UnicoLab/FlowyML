@@ -481,3 +481,27 @@ def test_run_follow_streams_through_completion_and_syncs_outputs(local_ui, monke
     assert store.load_run("attached")["cloud_sync_complete"]
     assert store.list_assets(run_id="attached")[0]["name"] == "diagnostics"
     artifacts.assert_called_once()
+
+
+def test_previously_synced_command_output_opens_offline(local_ui, monkeypatch):
+    from dataclasses import asdict
+    from flowyml.ui.backend.cloud_providers import AzureProvider, _job_cache
+    from flowyml.utils.run_logs import scope_run_files
+
+    client, store, _ = local_ui
+    run = {"run_id": "archived", "remote_job_id": ARM, "status": "completed", "cloud_sync_complete": True}
+    store.save_run(run["run_id"], run)
+    owned = scope_run_files(run, store)
+    payload = _job_cache(owned, "job-42") / "named-outputs" / "report" / "metrics.json"
+    payload.parent.mkdir(parents=True)
+    payload.write_text('{"accuracy":0.95}')
+    monkeypatch.setattr(AzureProvider, "_client", lambda *args: pytest.fail("A cached artifact contacted Azure"))
+    (artifact,) = AzureProvider().discover_artifacts(owned, run["run_id"])
+    row = {**asdict(artifact), "type": artifact.artifact_type, "run_id": run["run_id"]}
+    store.save_artifact(artifact.artifact_id, row)
+    endpoint = f"/api/assets/{artifact.artifact_id}"
+    assert client.get(endpoint + "/content").json() == {"accuracy": 0.95}
+    assert client.get(endpoint + "/download").content == payload.read_bytes()
+    # A new attempt with the same run ID must use its own recorded outputs.
+    store.save_run(run["run_id"], {**run, "run_file_id": "second-attempt"})
+    assert client.get(endpoint + "/download").status_code == 404

@@ -497,7 +497,7 @@ def download_asset(artifact_id: str, project: str | None = None, version: str | 
             raise HTTPException(404, detail="Artifact version not found")
         file_path = files[0]
     else:
-        file_path = _payload_path(asset, store)
+        file_path = _readable_payload_path(asset, store)
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="Artifact file not found on disk")
 
@@ -523,7 +523,7 @@ async def get_asset_content(artifact_id: str, project: str | None = None):
     if not artifact_path:
         raise HTTPException(status_code=404, detail="Artifact path not available")
 
-    file_path = _payload_path(asset, store)
+    file_path = _readable_payload_path(asset, store)
 
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="Artifact file not found on disk")
@@ -600,6 +600,31 @@ def _payload_path(asset, store):
             if _asset_path(other_path, source).resolve() == path.resolve():
                 raise HTTPException(404, detail="A project-specific artifact file could not be identified")
     return path
+
+
+def _readable_payload_path(asset, store):
+    try:
+        return _payload_path(asset, store)
+    except HTTPException as exc:
+        if exc.status_code != 404 or asset.get("storage") != "azure_ml" or not asset.get("run_id"):
+            raise
+        # Azure stores its verified output alongside the producing worker's offline snapshot.
+        from flowyml.ui.backend.cloud_providers import AzureProvider, cloud_metadata, cloud_platform
+        from flowyml.utils.run_logs import scope_run_files
+
+        run = cloud_metadata(store.load_run(asset["run_id"]) or {})
+        if cloud_platform(run) == "azure_ml" and run.get("remote_job_id"):
+            try:
+                payload = AzureProvider().cached_output(
+                    scope_run_files(run, store),
+                    asset["artifact_id"],
+                    asset["path"],
+                )
+            except (OSError, ValueError, KeyError, TypeError):
+                payload = None
+            if payload is not None:
+                return payload
+        raise
 
 
 def _bundle_response(directory: Path):

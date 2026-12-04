@@ -1131,6 +1131,23 @@ class AzureProvider(CloudProvider):
 
     def discover_artifacts(self, run: dict, run_id: str) -> list[CloudArtifact]:
         """Cache completed job outputs and logs, and index the worker materializer sidecars."""
+        return self._outputs(run, run_id)
+
+    def cached_output(self, run: dict, artifact_id: str, location: str) -> Path | None:
+        """Resolve an indexed output in this execution's local archive without contacting Azure."""
+        from flowyml.ui.backend.artifact_paths import resolve_within_root
+        from flowyml.utils.config import get_config
+        from flowyml.utils.run_logs import run_files_directory
+
+        root = run_files_directory(get_config().runs_dir.resolve(), run)
+        candidate = resolve_within_root(location, root)
+        if candidate.is_file():
+            for asset in self._outputs(run, run["run_id"], cached_path=candidate):
+                if asset.artifact_id == artifact_id and Path(asset.path).resolve() == candidate:
+                    return candidate
+        return None
+
+    def _outputs(self, run, run_id, *, cached_path=None):
         job_id = run["remote_job_id"]
         parent = job_id.rstrip("/").rsplit("/", 1)[-1]
         nodes = run.get("azureml_nodes", {})
@@ -1144,9 +1161,14 @@ class AzureProvider(CloudProvider):
             if status not in TERMINAL or status == "skipped":
                 continue
             worker = bool(nodes) and job_name != parent
-            cache = self._download(run, job_id, job_name, worker=worker, state=status)
-            if cache is None:
-                continue
+            if cached_path is None:
+                cache = self._download(run, job_id, job_name, worker=worker, state=status)
+                if cache is None:
+                    continue
+            else:
+                cache = _job_cache(run, job_name)
+                if not cached_path.is_relative_to(cache) or not cache.is_dir():
+                    continue
             if worker:
                 outcomes, files = self._worker_results(cache, run, job_name, status)
                 for name, outcome in outcomes.items():
@@ -1182,7 +1204,10 @@ class AzureProvider(CloudProvider):
             if not nodes or job_name == parent:
                 # Command jobs and pre-existing Azure pipelines may publish ordinary files.
                 for directory in (cache / "named-outputs", cache / "artifacts" / "outputs"):
-                    for path in sorted(directory.rglob("*")):
+                    if cached_path is not None and not cached_path.is_relative_to(directory):
+                        continue
+                    paths = [cached_path] if cached_path is not None else sorted(directory.rglob("*"))
+                    for path in paths:
                         if path.is_file() and path.resolve().is_relative_to(cache):
                             name = path.relative_to(cache).as_posix()
                             results.append(
